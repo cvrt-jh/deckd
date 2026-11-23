@@ -123,6 +123,10 @@ pub enum PanelError {
     /// [`resolve_http`] was given an action that is not `http`.
     #[error("not an http action")]
     NotHttp,
+    /// [`crate::ota::verify`]: the OTA image signature does not verify against
+    /// the public key (or the key itself is invalid).
+    #[error("OTA image signature does not verify")]
+    Signature,
 }
 
 /// Scheme, host and port of the HA URL, the only origin the token may go to.

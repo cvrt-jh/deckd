@@ -3,4 +3,7 @@
 //! here runs and is tested on the host.
 
 pub mod config;
+pub mod ha;
 pub mod hw;
+pub mod ota;
+pub mod state;
