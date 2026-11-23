@@ -61,4 +61,4 @@ Without credentials the panel logs `wifi: no credentials in NVS (deckpanel/wifi_
 
 ## Touch orientation
 
-`TOUCH_SWAP_XY`, `TOUCH_MIRROR_X`, `TOUCH_MIRROR_Y` in `src/touch.rs` (all false, as the BSP). Flip them if the corner keys log the wrong index.
+`TOUCH_SWAP_XY`, `TOUCH_MIRROR_X`, `TOUCH_MIRROR_Y` in `crates/panel/src/hw.rs` (all false, as the BSP). Flip them if the corner keys log the wrong index.

@@ -361,8 +361,8 @@ impl Display {
         Ok(())
     }
 
-    /// Backlight brightness in percent (clamped to 100). An I2C failure is
-    /// logged, not returned: brightness is cosmetic.
+    /// Backlight brightness in percent (0-100); a larger value or an I2C
+    /// failure is logged, not returned: brightness is cosmetic.
     pub fn set_brightness(&mut self, pct: u8) {
         if let Err(err) = self.expander.set_backlight(pct) {
             log::warn!("display: set brightness {pct}%: {err:#}");

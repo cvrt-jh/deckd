@@ -86,6 +86,7 @@ mod tests {
         Layout::Grid4x4.key_at(x, y, SCREEN)
     }
 
+    // Pins the board-verified corner mapping; change it together with the TOUCH_* constants.
     #[test]
     fn to_screen_corners() {
         assert_eq!(key_at_raw(10, 10), Some(0));
