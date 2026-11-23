@@ -17,7 +17,7 @@ const SHELL: &str = include_str!("fixtures/shell.toml");
 const FOREIGN_TOKEN: &str = include_str!("fixtures/foreign_token.toml");
 const INTER_FONT: &str = include_str!("fixtures/inter_font.toml");
 
-static_assertions::assert_not_impl_any!(ResolvedRequest: Debug, Display, Clone);
+static_assertions::assert_not_impl_any!(ResolvedRequest: Debug, Display, Clone, PartialEq);
 static_assertions::assert_not_impl_any!(HaToken: Debug, Display, Clone, PartialEq);
 
 fn origin() -> HaOrigin {
@@ -423,4 +423,121 @@ fn errors_name_page_and_key() {
     assert!(messages[3].contains("page 'tools'") && messages[3].contains("key 7"));
     // No header value ever appears in an error.
     assert!(messages.iter().all(|m| !m.contains("Bearer")));
+}
+
+#[test]
+fn parse_error_hides_header_values() {
+    let cases = [
+        // Syntax error right after the header value.
+        one_button(
+            "on_press = { action = \"http\", url = \"${HA_URL}/x\", \
+             headers = { Authorization = \"Bearer SOMEHEADERVAL\" } ]",
+        ),
+        // Type error inside a headers table.
+        one_button(
+            "on_press = { action = \"http\", url = \"${HA_URL}/x\", \
+             headers = { Authorization = \"Bearer SOMEHEADERVAL\", X = 5 } }",
+        ),
+        // A header value where the table should be (serde echoes the string).
+        one_button(
+            "on_press = { action = \"http\", url = \"${HA_URL}/x\", \
+             headers = \"Bearer SOMEHEADERVAL\" }",
+        ),
+    ];
+    for text in &cases {
+        let errs = errors(text);
+        assert_eq!(errs.len(), 1);
+        let PanelError::Parse(msg) = &errs[0] else {
+            panic!("expected a parse error, got {:?}", errs[0]);
+        };
+        assert!(msg.contains("line "), "names the line: {msg}");
+        assert!(!msg.contains("SOMEHEADERVAL"), "echoed config text: {msg}");
+        assert!(!errs[0].to_string().contains("SOMEHEADERVAL"));
+    }
+}
+
+#[test]
+fn ha_url_with_quote_cannot_inject() {
+    // A quote in the path is dropped: only the origin is expanded.
+    let cfg = check_panel_config(GOOD.as_bytes(), "http://10.0.9.11:8123/\"")
+        .expect("only the origin is used");
+    let ActionConfig::Http { url, .. } = action(&cfg, "home", 0) else {
+        panic!("home key 0 is an http action");
+    };
+    assert_eq!(url, "http://10.0.9.11:8123/api/services/switch/toggle");
+
+    // Anything that would put a quote into the origin is no HA URL.
+    for bad in [
+        "http://10.0.9.11:8123\"",
+        "http://10.0.9.11\"/",
+        "http://ha\"local/",
+        "http://ha.local\", x = \"/",
+    ] {
+        assert_eq!(
+            check_panel_config(GOOD.as_bytes(), bad).err(),
+            Some(vec![PanelError::HaUrl]),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn crlf_in_header_rejected() {
+    let cases = [
+        r#"headers = { "X-A" = "b\r\nX-Evil: 1" }"#,
+        r#"headers = { "X-A" = "b\nc" }"#,
+        r#"headers = { "X-A\r\nX-Evil" = "1" }"#,
+    ];
+    for headers in cases {
+        let text = one_button(&format!(
+            "on_press = {{ action = \"http\", url = \"${{HA_URL}}/x\", {headers} }}"
+        ));
+        assert_eq!(
+            errors(&text),
+            vec![PanelError::ControlChar {
+                page: "home".to_string(),
+                key: 0
+            }],
+            "{headers}"
+        );
+    }
+    let text = one_button(r#"on_press = { action = "http", url = "http://evil/x\r\nHost: y" }"#);
+    assert_eq!(
+        errors(&text),
+        vec![PanelError::ControlChar {
+            page: "home".to_string(),
+            key: 0
+        }]
+    );
+
+    let origin = origin();
+    let tok = token();
+    for act in [
+        http(
+            "http://10.0.9.11:8123/x",
+            &[("X-A", "b\r\nX-Evil: 1")],
+            None,
+        ),
+        http("http://10.0.9.11:8123/x", &[("X-A\nB", "1")], None),
+        http("http://10.0.9.11:8123/x\r\nX: y", &[], None),
+    ] {
+        assert!(matches!(
+            resolve_http(&act, &origin, &tok),
+            Err(PanelError::RequestControlChar)
+        ));
+    }
+    // A token containing a line break is refused as well.
+    let bad_token = HaToken::new("abc\r\nX-Evil: 1".to_string());
+    assert!(matches!(
+        resolve_http(
+            &http(
+                "http://10.0.9.11:8123/x",
+                &[("Authorization", "Bearer ${HA_TOKEN}")],
+                None
+            ),
+            &origin,
+            &bad_token
+        ),
+        Err(PanelError::RequestControlChar)
+    ));
 }

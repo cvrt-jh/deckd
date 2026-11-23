@@ -10,6 +10,7 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use deckd_core::config::{expand_vars, parse};
+use deckd_core::error::CoreError;
 use deckd_core::layout::Layout;
 use deckd_core::render::text::font_available;
 use deckd_core::schema::{ActionConfig, AppConfig, ButtonConfig};
@@ -99,6 +100,19 @@ pub enum PanelError {
         /// Button key.
         key: u8,
     },
+    /// An http action with CR, LF or NUL in its URL, a header name or a header
+    /// value (header injection).
+    #[error("page '{page}' key {key}: line break or NUL in the URL or a header")]
+    ControlChar {
+        /// Page id.
+        page: String,
+        /// Button key.
+        key: u8,
+    },
+    /// [`resolve_http`]: CR, LF or NUL in the URL, a header name or a header
+    /// value (also after the token was filled in); no request is built.
+    #[error("line break or NUL in the request URL or a header")]
+    RequestControlChar,
     /// [`resolve_http`]: the token was requested for a URL outside the HA
     /// origin; no request is built.
     #[error("the HA token is only allowed for the HA origin")]
@@ -138,11 +152,27 @@ impl HaOrigin {
         if scheme != "http" && scheme != "https" {
             return None;
         }
+        let host = url.host_str()?;
+        // Domain names, IPv4 and bracketed IPv6 only: no quote or other
+        // character that could break out of the TOML string `${HA_URL}` is
+        // expanded into.
+        if !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']' | ':'))
+        {
+            return None;
+        }
         Some(Self {
             scheme: scheme.to_string(),
-            host: url.host_str()?.to_string(),
+            host: host.to_string(),
             port: url.port_or_known_default()?,
         })
+    }
+
+    /// `scheme://host:port`, the text `${HA_URL}` expands to. Built from the
+    /// parsed parts, so it never carries a path, query or quote.
+    fn prefix(&self) -> String {
+        format!("{}://{}:{}", self.scheme, self.host, self.port)
     }
 
     /// Whether `url` parses to exactly this origin: same scheme, host and
@@ -192,9 +222,12 @@ pub struct ResolvedRequest {
 
 /// Check a fetched config before it replaces the cached one.
 ///
-/// `${HA_URL}` is expanded to `ha_url`; `${HA_TOKEN}` stays a placeholder
-/// for [`resolve_http`]. Size, encoding, the HA URL and the TOML parse are
+/// `${HA_URL}` is expanded to the parsed HA origin (`scheme://host:port`; a
+/// path in `ha_url` is dropped); `${HA_TOKEN}` stays a placeholder for
+/// [`resolve_http`]. Size, encoding, the HA URL and the TOML parse are
 /// checked first and stop the check; after that every error is collected.
+/// A parse error reports line, column and the parser's message with every
+/// quoted value redacted, never the config text itself.
 ///
 /// # Errors
 /// All reasons the config is unusable on the panel, each naming its page
@@ -205,10 +238,10 @@ pub fn check_panel_config(bytes: &[u8], ha_url: &str) -> Result<AppConfig, Vec<P
     }
     let text = std::str::from_utf8(bytes).map_err(|_| vec![PanelError::NotUtf8])?;
     let origin = HaOrigin::parse(ha_url).map_err(|e| vec![e])?;
-    let expanded = expand_vars(text, |name| {
-        (name == HA_URL_VAR).then(|| ha_url.to_string())
-    });
-    let cfg = parse(&expanded).map_err(|e| vec![PanelError::Parse(e.to_string())])?;
+    let prefix = origin.prefix();
+    let expanded = expand_vars(text, |name| (name == HA_URL_VAR).then(|| prefix.clone()));
+    let cfg =
+        parse(&expanded).map_err(|e| vec![PanelError::Parse(parse_message(&e, &expanded))])?;
 
     let mut errors = Vec::new();
     if cfg.deckd.layout != Layout::Grid4x4 {
@@ -235,6 +268,63 @@ pub fn check_panel_config(bytes: &[u8], ha_url: &str) -> Result<AppConfig, Vec<P
     } else {
         Err(errors)
     }
+}
+
+/// Message for a parse failure that never contains config text: the TOML
+/// parser's `Display` quotes the offending source line (which may hold a
+/// header value), so only its position and short message are used, and any
+/// value serde quotes in that message is redacted.
+fn parse_message(err: &CoreError, text: &str) -> String {
+    match err {
+        CoreError::Toml(e) => {
+            let msg = redact_quoted(e.message());
+            match e.span().and_then(|span| line_col(text, span.start)) {
+                Some((line, col)) => format!("TOML error at line {line}, column {col}: {msg}"),
+                None => format!("TOML error: {msg}"),
+            }
+        }
+        // `validate` names only page ids, key numbers and brightness.
+        CoreError::Config(msg) => format!("config error: {msg}"),
+        CoreError::Render(_) | CoreError::Font(_) => "config error".to_string(),
+    }
+}
+
+/// 1-based line and column (in characters) of byte offset `pos`.
+fn line_col(text: &str, pos: usize) -> Option<(usize, usize)> {
+    let before = text.get(..pos)?;
+    let line = before.matches('\n').count() + 1;
+    let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    Some((line, col))
+}
+
+/// Replace the content of every `"..."` and `` `...` `` span with `...`
+/// (backslash escapes inside double quotes are honored; an unclosed quote
+/// redacts to the end).
+fn redact_quoted(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut chars = msg.chars();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c != '"' && c != '`' {
+            continue;
+        }
+        out.push_str("...");
+        while let Some(inner) = chars.next() {
+            if inner == c {
+                out.push(c);
+                break;
+            }
+            if inner == '\\' && c == '"' {
+                chars.next();
+            }
+        }
+    }
+    out
+}
+
+/// CR, LF or NUL: header injection or C-string truncation in the HTTP client.
+fn has_control(text: &str) -> bool {
+    text.contains(['\r', '\n', '\0'])
 }
 
 fn check_button(
@@ -271,6 +361,9 @@ fn check_button(
                 Err(PanelError::TokenScope) => {
                     errors.push(PanelError::ForeignTokenUse { page, key });
                 }
+                Err(PanelError::RequestControlChar) => {
+                    errors.push(PanelError::ControlChar { page, key });
+                }
                 Err(_) => errors.push(PanelError::InvalidUrl { page, key }),
             }
         }
@@ -287,6 +380,8 @@ fn check_button(
 /// the HTTP client sends exactly what was checked.
 ///
 /// # Errors
+/// [`PanelError::RequestControlChar`] for CR, LF or NUL in the URL, a header
+/// name or a header value (before or after the token is filled in),
 /// [`PanelError::TokenScope`] for a token use outside the HA origin (also
 /// when the URL does not parse), [`PanelError::RequestUrl`] for an
 /// unparseable URL without a token use, [`PanelError::NotHttp`] for other
@@ -305,6 +400,13 @@ pub fn resolve_http(
     else {
         return Err(PanelError::NotHttp);
     };
+    if has_control(url)
+        || headers
+            .iter()
+            .any(|(n, v)| has_control(n) || has_control(v))
+    {
+        return Err(PanelError::RequestControlChar);
+    }
 
     let used = Cell::new(false);
     let fill = |text: &str| {
@@ -323,6 +425,10 @@ pub fn resolve_http(
     filled_headers.sort();
     let filled_body = body.as_deref().map(fill);
     let token_used = used.get();
+    // The token itself must not smuggle a line break into the request.
+    if has_control(&filled_url) || filled_headers.iter().any(|(_, v)| has_control(v)) {
+        return Err(PanelError::RequestControlChar);
+    }
 
     let Ok(parsed) = Url::parse(&filled_url) else {
         return Err(if token_used {
