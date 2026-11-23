@@ -3,8 +3,31 @@
 use std::collections::BTreeSet;
 
 use deckd_panel_logic::config::HaToken;
-use deckd_panel_logic::ha::{auth_message, parse, subscribe_message, HaMessage, MAX_WS_MESSAGE};
+use deckd_panel_logic::ha::{
+    auth_message, parse as parse_with, subscribe_message, HaMessage, MAX_WS_MESSAGE,
+};
 use serde_json::Value;
+
+/// Every entity id the tests below use counts as referenced.
+fn refs() -> BTreeSet<String> {
+    [
+        "light.kneipe",
+        "switch.videobar",
+        "light.a",
+        "light.b",
+        "light.c",
+        "light.d",
+        "light.e",
+        "light.ok",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+fn parse(text: &str) -> HaMessage {
+    parse_with(text, &refs())
+}
 
 fn entities(msg: HaMessage) -> Vec<(String, Option<String>)> {
     match msg {
@@ -179,6 +202,41 @@ fn subscribe_message_lists_sorted_entities() {
     );
     let msg: Value = serde_json::from_str(&text).expect("subscribe message is JSON");
     assert_eq!(msg["id"], 5);
+}
+
+#[test]
+fn parse_skips_unreferenced_ids() {
+    let text = r#"{"id":1,"type":"event","event":{
+        "a":{"light.kneipe":{"s":"on"},"light.stranger":{"s":"on"}},
+        "c":{"light.other":{"+":{"s":"off"}}},
+        "r":["light.gone","switch.videobar"]
+    }}"#;
+    let mut list = entities(parse(text));
+    list.sort();
+    assert_eq!(
+        list,
+        vec![
+            some("light.kneipe", "on"),
+            ("switch.videobar".to_string(), None)
+        ]
+    );
+    // Known-answer control: with an empty referenced set nothing is kept.
+    assert_eq!(
+        parse_with(text, &BTreeSet::new()),
+        HaMessage::Entities(Vec::new())
+    );
+}
+
+#[test]
+fn parse_collapses_duplicate_ids() {
+    let text = r#"{"id":1,"type":"event","event":{"r":["light.a","light.a","light.a"]}}"#;
+    assert_eq!(entities(parse(text)), vec![("light.a".to_string(), None)]);
+}
+
+#[test]
+fn parse_escaped_id_and_state() {
+    let text = r#"{"id":1,"type":"event","event":{"a":{"light.kneipe":{"s":"on"}}}}"#;
+    assert_eq!(entities(parse(text)), vec![some("light.kneipe", "on")]);
 }
 
 #[test]

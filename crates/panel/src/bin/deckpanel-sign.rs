@@ -13,6 +13,7 @@ use std::process::ExitCode;
 
 use deckd_panel_logic::ota::ImageHasher;
 use ed25519_dalek::{Signer, SigningKey};
+use zeroize::Zeroizing;
 
 const ENV: &str = "DECKPANEL_OTA_SIGNING_KEY";
 const USAGE: &str = "usage: deckpanel-sign <image.bin> | deckpanel-sign --pubkey";
@@ -45,21 +46,25 @@ fn run() -> Result<String, &'static str> {
     Ok(to_hex(&key.sign(&digest).to_bytes()))
 }
 
+/// The env copy and the seed bytes are wiped on drop (also on every error
+/// path); `SigningKey` wipes itself (`zeroize` feature of ed25519-dalek).
 fn signing_key() -> Result<SigningKey, &'static str> {
-    let raw = std::env::var(ENV)
-        .map_err(|_| "DECKPANEL_OTA_SIGNING_KEY is not set or not valid UTF-8")?;
+    let raw = Zeroizing::new(
+        std::env::var(ENV)
+            .map_err(|_| "DECKPANEL_OTA_SIGNING_KEY is not set or not valid UTF-8")?,
+    );
     let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
     let seed = parse_seed(trimmed)
         .ok_or("DECKPANEL_OTA_SIGNING_KEY is not 64 hex characters (32-byte seed)")?;
     Ok(SigningKey::from_bytes(&seed))
 }
 
-fn parse_seed(hex: &str) -> Option<[u8; 32]> {
+fn parse_seed(hex: &str) -> Option<Zeroizing<[u8; 32]>> {
     let (pairs, rest) = hex.as_bytes().as_chunks::<2>();
     if pairs.len() != 32 || !rest.is_empty() {
         return None;
     }
-    let mut seed = [0u8; 32];
+    let mut seed = Zeroizing::new([0u8; 32]);
     for (out, [hi, lo]) in seed.iter_mut().zip(pairs) {
         *out = (nibble(*hi)? << 4) | nibble(*lo)?;
     }
@@ -79,6 +84,7 @@ fn hash_file(path: &std::ffi::OsStr) -> Result<[u8; 32], &'static str> {
     let mut file = File::open(path).map_err(|_| "cannot open the image file")?;
     let mut hasher = ImageHasher::new();
     let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0usize;
     loop {
         let n = file
             .read(&mut buf)
@@ -86,7 +92,11 @@ fn hash_file(path: &std::ffi::OsStr) -> Result<[u8; 32], &'static str> {
         if n == 0 {
             break;
         }
+        total += n;
         hasher.update(&buf[..n]);
+    }
+    if total == 0 {
+        return Err("the image file is empty");
     }
     Ok(hasher.finish())
 }

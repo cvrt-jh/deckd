@@ -10,14 +10,17 @@ deckd-core = { path = "../core", default-features = false, features = [
     "font-jb-bold",
     "font-jb-extrabold",
 ] }
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
-serde_json = "1"
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 thiserror = "2"
 url = "2"
+zeroize = "1"
 
 [dev-dependencies]
 static_assertions = "1"
+stats_alloc = "0.1"
 
 [lints.rust]
 unsafe_code = "forbid"

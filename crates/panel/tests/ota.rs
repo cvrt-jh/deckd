@@ -71,6 +71,20 @@ fn wrong_key_rejected() {
 }
 
 #[test]
+fn identity_key_rejected() {
+    // Identity point as public key, R = identity, s = 0: the non-strict
+    // equation [s]B = R + [k]A holds for every message, so only a strict
+    // check (weak key rejection) refuses it.
+    let mut pubkey = [0u8; 32];
+    pubkey[0] = 1;
+    let mut sig = [0u8; 64];
+    sig[0] = 1;
+    for d in [[0u8; 32], digest(&image())] {
+        assert_eq!(verify(&d, &sig, &pubkey), Err(PanelError::Signature));
+    }
+}
+
+#[test]
 fn hasher_matches_one_shot() {
     let img = image();
     let mut h = ImageHasher::new();

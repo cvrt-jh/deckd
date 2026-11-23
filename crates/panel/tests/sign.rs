@@ -101,6 +101,18 @@ fn sign_never_prints_key() {
 }
 
 #[test]
+fn sign_rejects_empty_image() {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("sign-empty.bin");
+    std::fs::write(&path, b"").expect("write empty image");
+    let out = run(Some(SEED_HEX), &[path.to_str().expect("path")]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.stdout, b"");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("empty"), "stderr: {stderr}");
+    assert_no_piece(&stderr, SEED_HEX);
+}
+
+#[test]
 fn sign_prints_only_the_signature() {
     let path = image_file("sign-ok.bin");
     let out = run(

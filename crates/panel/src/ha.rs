@@ -3,11 +3,20 @@
 //! The panel authenticates, subscribes to the entities its config references
 //! with `subscribe_entities` and reads state pushes. Input comes from the
 //! network, so [`parse`] drops anything longer than [`MAX_WS_MESSAGE`] without
-//! looking at it and maps every unexpected shape to [`HaMessage::Other`].
+//! looking at it, maps every unexpected shape to [`HaMessage::Other`] and
+//! never builds a JSON tree: it walks the input with borrowed, typed
+//! deserialization and allocates only for referenced entity ids, so memory
+//! stays bounded by the referenced set, not by the message.
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::marker::PhantomData;
 
-use serde_json::{Map, Value};
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use serde_json::Value;
 
 use crate::config::HaToken;
 
@@ -31,8 +40,9 @@ pub enum HaMessage {
         /// Whether HA accepted the command.
         success: bool,
     },
-    /// A `subscribe_entities` event: `(entity_id, Some(state))` for an added
-    /// or changed state, `(entity_id, None)` for a removed entity.
+    /// A `subscribe_entities` event, referenced ids only, each id once:
+    /// `(entity_id, Some(state))` for an added or changed state,
+    /// `(entity_id, None)` for a removed entity.
     Entities(Vec<(String, Option<String>)>),
     /// Anything else, including oversized and malformed input.
     Other,
@@ -61,67 +71,232 @@ pub fn subscribe_message(id: u32, entities: &BTreeSet<String>) -> String {
 ///
 /// Input longer than [`MAX_WS_MESSAGE`] bytes is not parsed and yields
 /// [`HaMessage::Other`], as does anything that is not a known message shape.
+/// Event entries for ids not in `referenced` are skipped without allocating.
 #[must_use]
-pub fn parse(text: &str) -> HaMessage {
-    if text.len() > MAX_WS_MESSAGE {
+pub fn parse(text: &str, referenced: &BTreeSet<String>) -> HaMessage {
+    if text.len() > MAX_WS_MESSAGE || !text.trim_start().starts_with('{') {
         return HaMessage::Other;
     }
-    let Ok(Value::Object(msg)) = serde_json::from_str::<Value>(text) else {
+    let Ok(envelope) = serde_json::from_str::<Envelope>(text) else {
         return HaMessage::Other;
     };
-    match msg.get("type").and_then(Value::as_str) {
+    match envelope.kind.as_ref().map(|kind| kind.0.as_ref()) {
         Some("auth_required") => HaMessage::AuthRequired,
         Some("auth_ok") => HaMessage::AuthOk,
         Some("auth_invalid") => HaMessage::AuthInvalid,
-        Some("result") => parse_result(&msg),
-        Some("event") => match msg.get("event") {
-            Some(Value::Object(event)) => HaMessage::Entities(parse_event(event)),
-            _ => HaMessage::Other,
-        },
+        Some("result") => parse_result(envelope.id, envelope.success),
+        Some("event") => envelope
+            .event
+            .and_then(|event| parse_event(event.get(), referenced))
+            .map_or(HaMessage::Other, HaMessage::Entities),
         _ => HaMessage::Other,
     }
 }
 
-fn parse_result(msg: &Map<String, Value>) -> HaMessage {
-    let id = msg
-        .get("id")
-        .and_then(Value::as_u64)
-        .and_then(|id| u32::try_from(id).ok());
-    let success = msg.get("success").and_then(Value::as_bool);
+/// Top-level fields; every other field is skipped unparsed.
+#[derive(Deserialize)]
+struct Envelope<'a> {
+    #[serde(rename = "type", borrow, default)]
+    kind: Option<Text<'a>>,
+    #[serde(borrow, default)]
+    id: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    success: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    event: Option<&'a RawValue>,
+}
+
+/// A JSON string, borrowed from the input unless it contains escapes.
+struct Text<'a>(Cow<'a, str>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for Text<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TextVisitor<'a>(PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> Visitor<'de> for TextVisitor<'a> {
+            type Value = Text<'a>;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a string")
+            }
+
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(Text(Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Text(Cow::Owned(v.to_string())))
+            }
+        }
+
+        deserializer.deserialize_str(TextVisitor(PhantomData))
+    }
+}
+
+/// An `a` entry, or the `+` part of a `c` entry: only the state `s`.
+#[derive(Deserialize)]
+struct StateEntry<'a> {
+    #[serde(borrow)]
+    s: Text<'a>,
+}
+
+/// A `c` entry; without `+.s` it is an attributes-only change.
+#[derive(Deserialize)]
+struct ChangeEntry<'a> {
+    #[serde(rename = "+", borrow)]
+    plus: StateEntry<'a>,
+}
+
+fn parse_result(id: Option<&RawValue>, success: Option<&RawValue>) -> HaMessage {
+    let id = id.and_then(|raw| serde_json::from_str::<u32>(raw.get()).ok());
+    let success = success.and_then(|raw| serde_json::from_str::<bool>(raw.get()).ok());
     match (id, success) {
         (Some(id), Some(success)) => HaMessage::Result { id, success },
         _ => HaMessage::Other,
     }
 }
 
-/// Entries of a `subscribe_entities` event: `a` (added, full state `s`),
-/// `c` (changed, new state in `+.s`; a change without `+.s` is attributes
-/// only and skipped) and `r` (removed ids). Entries of the wrong type are
+/// Referenced entity id -> new state (`None`: removed). A map, so an id
+/// repeated in one event collapses to its last entry.
+type Updates = BTreeMap<String, Option<String>>;
+
+/// `None` unless `event` is a JSON object.
+fn parse_event(
+    event: &str,
+    referenced: &BTreeSet<String>,
+) -> Option<Vec<(String, Option<String>)>> {
+    let mut updates = Updates::new();
+    let mut deserializer = serde_json::Deserializer::from_str(event);
+    EventSeed {
+        referenced,
+        updates: &mut updates,
+    }
+    .deserialize(&mut deserializer)
+    .ok()?;
+    Some(updates.into_iter().collect())
+}
+
+/// The event object: `a` (added), `c` (changed), `r` (removed); other keys
+/// are skipped.
+struct EventSeed<'r, 'u> {
+    referenced: &'r BTreeSet<String>,
+    updates: &'u mut Updates,
+}
+
+impl<'de> DeserializeSeed<'de> for EventSeed<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for EventSeed<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a subscribe_entities event object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<Text>()? {
+            let entries = EntriesSeed {
+                changed: key.0 == "c",
+                referenced: self.referenced,
+                updates: &mut *self.updates,
+            };
+            match key.0.as_ref() {
+                "a" | "c" => map.next_value_seed(entries)?,
+                "r" => map.next_value_seed(RemovedSeed(entries))?,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The `a` or `c` object: entity id -> entry. Unreferenced ids are skipped
+/// unparsed; a referenced entry of the wrong shape is skipped too.
+struct EntriesSeed<'r, 'u> {
+    changed: bool,
+    referenced: &'r BTreeSet<String>,
+    updates: &'u mut Updates,
+}
+
+impl<'de> DeserializeSeed<'de> for EntriesSeed<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for EntriesSeed<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("an object of entity entries")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(id) = map.next_key::<Text>()? {
+            if !self.referenced.contains(id.0.as_ref()) {
+                map.next_value::<IgnoredAny>()?;
+                continue;
+            }
+            let raw: &RawValue = map.next_value()?;
+            let state = if self.changed {
+                serde_json::from_str::<ChangeEntry>(raw.get())
+                    .ok()
+                    .map(|entry| entry.plus.s)
+            } else {
+                serde_json::from_str::<StateEntry>(raw.get())
+                    .ok()
+                    .map(|entry| entry.s)
+            };
+            if let Some(state) = state {
+                self.updates
+                    .insert(id.0.into_owned(), Some(state.0.into_owned()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The `r` array of removed ids. Unreferenced ids and non-strings are
 /// skipped.
-fn parse_event(event: &Map<String, Value>) -> Vec<(String, Option<String>)> {
-    let mut out = Vec::new();
-    if let Some(Value::Object(added)) = event.get("a") {
-        for (id, entry) in added {
-            if let Some(state) = entry.get("s").and_then(Value::as_str) {
-                out.push((id.clone(), Some(state.to_string())));
+struct RemovedSeed<'r, 'u>(EntriesSeed<'r, 'u>);
+
+impl<'de> DeserializeSeed<'de> for RemovedSeed<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for RemovedSeed<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("an array of entity ids")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while let Some(raw) = seq.next_element::<&RawValue>()? {
+            // Only strings can be ids; checking first avoids building an
+            // error for every other value.
+            if !raw.get().starts_with('"') {
+                continue;
+            }
+            if let Ok(Text(id)) = serde_json::from_str::<Text>(raw.get()) {
+                if self.0.referenced.contains(id.as_ref()) {
+                    self.0.updates.insert(id.into_owned(), None);
+                }
             }
         }
+        Ok(())
     }
-    if let Some(Value::Object(changed)) = event.get("c") {
-        for (id, entry) in changed {
-            if let Some(state) = entry
-                .get("+")
-                .and_then(|plus| plus.get("s"))
-                .and_then(Value::as_str)
-            {
-                out.push((id.clone(), Some(state.to_string())));
-            }
-        }
-    }
-    if let Some(Value::Array(removed)) = event.get("r") {
-        for id in removed.iter().filter_map(Value::as_str) {
-            out.push((id.to_string(), None));
-        }
-    }
-    out
 }
