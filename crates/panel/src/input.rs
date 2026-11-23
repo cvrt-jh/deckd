@@ -1,0 +1,140 @@
+//! Touch gestures and idle dimming. Pure state machines over polled touch
+//! samples; the caller supplies millisecond timestamps, nothing here reads a
+//! clock.
+
+use deckd_core::layout::{Layout, Size};
+
+/// Hold time after which a press becomes a long press.
+pub const LONG_PRESS_MS: u64 = 3000;
+/// Time without touch after which the backlight dims.
+pub const IDLE_DIM_MS: u64 = 60_000;
+/// Backlight percentage while dimmed.
+pub const DIM_PCT: u8 = 10;
+
+const SCREEN: Size = Size { w: 480, h: 480 };
+
+/// A recognised gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gesture {
+    /// Released on the same key the press started on.
+    Tap(u8),
+    /// Held for [`LONG_PRESS_MS`] anywhere on the screen.
+    LongPress,
+}
+
+struct Press {
+    start_ms: u64,
+    /// Key under the first touch point; `None` when the press began in a gap.
+    start_key: Option<u8>,
+    /// Key under the most recent touch point.
+    last_key: Option<u8>,
+    long_fired: bool,
+}
+
+/// Turns polled touch samples into [`Gesture`]s.
+#[derive(Default)]
+pub struct PressTracker {
+    press: Option<Press>,
+}
+
+impl PressTracker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed one poll: `Some((x, y))` while a finger is down, `None` otherwise.
+    ///
+    /// A tap needs the press to start and end on the same key (a slide or a
+    /// release in a gap cancels) and to be shorter than [`LONG_PRESS_MS`].
+    /// A long press fires once, at the first sample at or past the threshold
+    /// (also on release if no sample crossed it), and suppresses the tap.
+    pub fn update(&mut self, touch: Option<(u16, u16)>, now_ms: u64) -> Option<Gesture> {
+        match (touch, self.press.take()) {
+            (None, None) => None,
+            (Some((x, y)), None) => {
+                let key = Layout::Grid4x4.key_at(x, y, SCREEN);
+                self.press = Some(Press {
+                    start_ms: now_ms,
+                    start_key: key,
+                    last_key: key,
+                    long_fired: false,
+                });
+                None
+            }
+            (Some((x, y)), Some(mut press)) => {
+                press.last_key = Layout::Grid4x4.key_at(x, y, SCREEN);
+                let fire = !press.long_fired && held(&press, now_ms) >= LONG_PRESS_MS;
+                press.long_fired |= fire;
+                self.press = Some(press);
+                fire.then_some(Gesture::LongPress)
+            }
+            (None, Some(press)) => {
+                if press.long_fired {
+                    None
+                } else if held(&press, now_ms) >= LONG_PRESS_MS {
+                    Some(Gesture::LongPress)
+                } else if press.start_key == press.last_key {
+                    press.start_key.map(Gesture::Tap)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+fn held(press: &Press, now_ms: u64) -> u64 {
+    now_ms.saturating_sub(press.start_ms)
+}
+
+/// What the firmware must do with a touch sample's press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchOutcome {
+    /// The panel was dimmed: this touch only wakes it. The firmware must
+    /// ignore every gesture of the press that began with `Wake`, including its
+    /// release.
+    Wake,
+    /// The panel was awake: handle the touch normally.
+    Pass,
+}
+
+/// Idle timer that dims the backlight after [`IDLE_DIM_MS`] without touch.
+pub struct Idle {
+    last_touch_ms: u64,
+}
+
+impl Idle {
+    #[must_use]
+    pub fn new(now_ms: u64) -> Self {
+        Self {
+            last_touch_ms: now_ms,
+        }
+    }
+
+    fn dimmed(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.last_touch_ms) >= IDLE_DIM_MS
+    }
+
+    /// Register a touch and report whether it only woke a dimmed panel.
+    pub fn on_touch(&mut self, now_ms: u64) -> TouchOutcome {
+        let outcome = if self.dimmed(now_ms) {
+            TouchOutcome::Wake
+        } else {
+            TouchOutcome::Pass
+        };
+        self.last_touch_ms = now_ms;
+        outcome
+    }
+
+    /// Backlight percentage to show now: `full` while active, [`DIM_PCT`]
+    /// after the idle timeout.
+    #[must_use]
+    pub fn brightness(&self, now_ms: u64, full: u8) -> u8 {
+        if self.dimmed(now_ms) {
+            DIM_PCT
+        } else {
+            full
+        }
+    }
+}

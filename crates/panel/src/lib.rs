@@ -5,5 +5,6 @@
 pub mod config;
 pub mod ha;
 pub mod hw;
+pub mod input;
 pub mod ota;
 pub mod state;
