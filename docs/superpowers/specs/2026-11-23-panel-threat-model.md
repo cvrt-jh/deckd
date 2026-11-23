@@ -82,22 +82,29 @@ HA has no scoped tokens: the token grants whatever the non-admin user can do.
   concurrent request is refused); 30 s receive timeout.
 - Test: device check (Task 10).
 
+### A9 Downgrade to an older signed image
+- Threat: an old, validly signed image with a known flaw is pushed to `POST /ota`.
+- Invariant: OTA rejects an image whose embedded app version (`esp_app_desc`
+  version, semver from `CARGO_PKG_VERSION`) is lower than the running one; an
+  equal version is allowed only with a different git sha (reinstall of a fix build).
+- Test: `older_version_rejected` in the panel crate, testing the pure function
+  `fn accept_version(running: &str, candidate: &str) -> bool`. Owner: Task 5 for the
+  function, Task 10 for the device check.
+
 ## Not covered
 
 - Denial of service by Wi-Fi jamming.
 - Home Assistant itself compromised (it holds every device, the panel adds nothing).
 
-## Open questions
+## Decisions
 
-1. Spoofed config against the HA origin: A1 stops the token leaving, but a forged
-   config can still make the panel POST any HA service to the HA origin with the
-   token (e.g. unlock a door button), since that origin is allowed. Whoever can
-   write HA `www/` or MITM E2 can do this. Not in the brief; accept, or restrict
-   action URLs to an allowlist/path prefix?
-2. Downgrade: the signature check does not stop pushing an older, validly signed
-   image with a known flaw to `POST /ota`. Is a monotonic version check wanted?
-3. OTA is reachable by anyone on VLAN 9 (unauthenticated; only the signature
-   gates it). A repeated valid upload can still reboot the panel. Accept, or add
-   an HTTP auth secret?
-4. The Wi-Fi PSK is shared by all IoT devices, so E8 alone gives access to E5 and
-   E2. Accepted implicitly; confirm.
+1. Forged config calling any HA service at the HA origin: accepted. Same trust as
+   A6 (anyone who can spoof HA on VLAN 9 can already MITM it); limited by the
+   dedicated non-admin HA user; pinning the config hash would defeat editing
+   without a reflash.
+2. Downgrade: not accepted, see A9.
+3. OTA endpoint has no auth beyond the signature: accepted. The signature is the
+   authentication; the endpoint only accepts signed images and caps size and
+   concurrency (A8).
+4. IoT PSK as the only gate to config fetch and OTA: accepted (internal network,
+   Jay's decision on physical and network trust); the signature still protects OTA.
