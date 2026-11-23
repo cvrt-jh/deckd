@@ -233,10 +233,41 @@ fn parse_collapses_duplicate_ids() {
     assert_eq!(entities(parse(text)), vec![("light.a".to_string(), None)]);
 }
 
+/// JSON unicode escape of `c`, built at runtime (backslash = char 92) so no
+/// tool or editor can decode it in the source.
+fn esc(c: char) -> String {
+    format!("{}u{:04x}", char::from(92u8), u32::from(c))
+}
+
 #[test]
 fn parse_escaped_id_and_state() {
-    let text = r#"{"id":1,"type":"event","event":{"a":{"light.kneipe":{"s":"on"}}}}"#;
-    assert_eq!(entities(parse(text)), vec![some("light.kneipe", "on")]);
+    let backslash = char::from(92u8);
+
+    // Escaped `a` key and escaped state.
+    let added = format!(
+        r#"{{"id":1,"type":"event","event":{{"a":{{"light.{}neipe":{{"s":"o{}{}"}}}}}}}}"#,
+        esc('k'),
+        esc('f'),
+        esc('f')
+    );
+    assert!(added.contains(backslash), "input really is escaped");
+    assert_eq!(entities(parse(&added)), vec![some("light.kneipe", "off")]);
+
+    // Escaped id in `r`.
+    let removed = format!(
+        r#"{{"id":1,"type":"event","event":{{"r":["switch.{}ideobar"]}}}}"#,
+        esc('v')
+    );
+    assert!(removed.contains(backslash), "input really is escaped");
+    assert_eq!(
+        entities(parse(&removed)),
+        vec![("switch.videobar".to_string(), None)]
+    );
+
+    // Escaped `type`.
+    let auth = format!(r#"{{"type":"auth{}ok"}}"#, esc('_'));
+    assert!(auth.contains(backslash), "input really is escaped");
+    assert_eq!(parse(&auth), HaMessage::AuthOk);
 }
 
 #[test]
