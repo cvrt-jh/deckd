@@ -4,6 +4,7 @@
 //! `wifi_psk` and `panel_name`. Nothing here ever logs the PSK.
 
 use anyhow::{anyhow, bail, Context as _, Result};
+use deckd_panel_logic::hw::format_mac;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::modem::Modem;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
@@ -98,13 +99,4 @@ fn read_str(settings: &EspNvs<NvsDefault>, key: &str) -> Result<Option<String>> 
         .get_str(key, &mut buf)
         .with_context(|| format!("read NVS {NVS_NAMESPACE}/{key}"))?;
     Ok(value.map(str::to_owned))
-}
-
-/// `aa:bb:cc:dd:ee:ff`.
-#[must_use]
-pub fn format_mac(mac: [u8; 6]) -> String {
-    mac.iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<Vec<_>>()
-        .join(":")
 }

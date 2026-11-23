@@ -1,0 +1,19 @@
+[package]
+name = "deckd-panel-logic"
+version = "0.1.0"
+edition = "2021"
+description = "Host-testable logic of the deckd ESP32-S3 touch panel firmware"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+deckd-core = { path = "../core", default-features = false, features = [
+    "font-jb-bold",
+    "font-jb-extrabold",
+] }
+thiserror = "2"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

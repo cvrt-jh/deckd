@@ -18,6 +18,7 @@ use core::ptr;
 
 use anyhow::{bail, ensure, Context as _, Result};
 use deckd_core::layout::{Rect, Size};
+use deckd_panel_logic::hw::rgb565;
 use esp_idf_svc::hal::delay::{Ets, FreeRtos};
 use esp_idf_svc::hal::gpio::{Output, OutputPin, PinDriver};
 use esp_idf_svc::sys;
@@ -432,10 +433,4 @@ fn new_rgb_panel() -> Result<sys::esp_lcd_panel_handle_t> {
     sys::esp!(unsafe { sys::esp_lcd_new_rgb_panel(&raw const config, &raw mut panel) })
         .context("rgb panel: create (framebuffer needs PSRAM)")?;
     Ok(panel)
-}
-
-/// RGBA8888 channel values to RGB565.
-#[must_use]
-pub fn rgb565(r: u8, g: u8, b: u8) -> u16 {
-    (u16::from(r >> 3) << 11) | (u16::from(g >> 2) << 5) | u16::from(b >> 3)
 }

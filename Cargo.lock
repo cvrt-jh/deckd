@@ -465,6 +465,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "deckd-panel-logic"
+version = "0.1.0"
+dependencies = [
+ "deckd-core",
+ "thiserror",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

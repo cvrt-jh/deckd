@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use anyhow::{Context as _, Result};
+use deckd_panel_logic::hw::backlight_pwm;
 use esp_idf_svc::hal::delay::FreeRtos;
 use esp_idf_svc::hal::gpio::{InputPin, OutputPin};
 use esp_idf_svc::hal::i2c::{I2c, I2cConfig, I2cDriver};
@@ -136,12 +137,15 @@ impl Expander {
         Ok(expander)
     }
 
-    /// Backlight brightness in percent (clamped to 100).
+    /// Backlight brightness in percent (0-100).
     ///
     /// # Errors
-    /// Fails on an I2C error.
+    /// Fails above 100 % or on an I2C error.
     pub fn set_backlight(&mut self, pct: u8) -> Result<()> {
-        self.write_reg(CH32_REG_PWM, backlight_pwm(pct)?)
+        self.write_reg(
+            CH32_REG_PWM,
+            backlight_pwm(pct).context("backlight: invalid brightness")?,
+        )
     }
 
     fn write_reg(&mut self, reg: u8, value: u8) -> Result<()> {
@@ -150,16 +154,4 @@ impl Expander {
             .write(CH32_ADDR, &[reg, value], I2C_TIMEOUT_TICKS)
             .with_context(|| format!("expander: write reg {reg:#04x}"))
     }
-}
-
-/// CH32V003 PWM register value for a brightness in percent (clamped to 100).
-///
-/// The PWM is inverted: the BSP's `bsp_display_brightness_set` writes
-/// `(100 - pct) * 255 / 100`, so 100 % is PWM 0 and 0 % is PWM 255.
-///
-/// # Errors
-/// Never in practice (the value is at most 255); the conversion is checked.
-pub fn backlight_pwm(pct: u8) -> Result<u8> {
-    let inverted = 100 - u16::from(pct.min(100));
-    u8::try_from(inverted * 255 / 100).context("backlight: PWM value out of range")
 }

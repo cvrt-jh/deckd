@@ -7,7 +7,7 @@ license = "MIT OR Apache-2.0"
 readme = "README.md"
 
 [workspace]
-members = [".", "crates/core"]
+members = [".", "crates/core", "crates/panel"]
 exclude = ["firmware"]
 
 [dependencies]

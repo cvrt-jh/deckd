@@ -9,6 +9,7 @@
 
 use anyhow::{Context as _, Result};
 use deckd_core::layout::Size;
+use deckd_panel_logic::hw::to_screen;
 
 use crate::board::SharedI2c;
 
@@ -32,18 +33,6 @@ const STATUS_READY: u8 = 0x80;
 const STATUS_COUNT_MASK: u8 = 0x0F;
 /// The GT911 reports at most 5 points; a larger count is a glitch.
 const MAX_POINTS: u8 = 5;
-
-/// Orientation of raw GT911 coordinates relative to the screen.
-///
-/// The Waveshare BSP configures the touch with `swap_xy = 0, mirror_x = 0,
-/// mirror_y = 0` and the display without rotation. If the corner-tap check
-/// shows swapped or mirrored axes, flip these three constants (and only
-/// these).
-pub const TOUCH_SWAP_XY: bool = false;
-/// Mirror the X axis after the optional swap.
-pub const TOUCH_MIRROR_X: bool = false;
-/// Mirror the Y axis after the optional swap.
-pub const TOUCH_MIRROR_Y: bool = false;
 
 /// I2C timeout for one touch transaction, in `FreeRTOS` ticks (1 ms each at
 /// `CONFIG_FREERTOS_HZ=1000`).
@@ -126,22 +115,4 @@ impl Touch {
             .borrow_mut()
             .write(self.addr, &[hi, lo, value], I2C_TIMEOUT_TICKS)
     }
-}
-
-/// Map a raw GT911 point to screen coordinates using the orientation
-/// constants, clamped to the screen.
-#[must_use]
-pub fn to_screen(raw_x: u16, raw_y: u16, screen: Size) -> (u16, u16) {
-    let (x, y) = if TOUCH_SWAP_XY {
-        (raw_y, raw_x)
-    } else {
-        (raw_x, raw_y)
-    };
-    let max_x = screen.w.saturating_sub(1);
-    let max_y = screen.h.saturating_sub(1);
-    let x = x.min(max_x);
-    let y = y.min(max_y);
-    let x = if TOUCH_MIRROR_X { max_x - x } else { x };
-    let y = if TOUCH_MIRROR_Y { max_y - y } else { y };
-    (x, y)
 }

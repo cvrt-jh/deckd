@@ -27,6 +27,9 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
+      - name: Format firmware
+        run: rustfmt --check --edition 2021 firmware/esp32-s3/src/*.rs
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 

@@ -376,10 +376,19 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "deckd-core",
+ "deckd-panel-logic",
  "embuild",
  "esp-idf-svc",
  "log",
  "toml",
+]
+
+[[package]]
+name = "deckd-panel-logic"
+version = "0.1.0"
+dependencies = [
+ "deckd-core",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
