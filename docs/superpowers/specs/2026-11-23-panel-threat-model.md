@@ -26,7 +26,7 @@ services and HA, not only VLAN 9 hosts. "On the network" below means both.
 | E9 | OTA server, any other method or path (HEAD, GET, ...) | anyone on the network | only `POST /ota` is registered; the rest get 404/405 with no side effects (device check, Task 10) |
 | E10 | HTTP response parsing of E2 and E4 | whoever answers the request | status, headers, body from a possibly hostile server; bounded by A1, A2 |
 | E11 | DHCP client | anyone on the L2 segment | on-path vector, see A6 |
-| E12 | Config deploy path: `scp` to `homelab-ha:/config/www` | holder of the `homelab-ha` ssh key | the real trust anchor for E2 |
+| E12 | Config deploy path: `scp` to `homelab-ha:/config/www` | holder of the `homelab-ha` ssh key (`[ssh] homelab-home-assistant`, root on the HA host: can do far more than write the config) | the real trust anchor for E2 |
 | E13 | Operator tools: `tools/provision.sh`, `tools/flash.sh`, `tools/ota.sh`, `deckpanel-sign`, `deckpanel-check` | a process running as jh on the Mac | handle secrets, see A5 |
 
 The panel runs no mDNS responder and no other listener than E5.
@@ -39,7 +39,7 @@ The panel runs no mDNS responder and no other listener than E5.
 | HA token (panel user `deckpanel-jh-desk`, non-admin) | NVS (`ha_token`); 1Password `[api] homeassistant-deckpanel-jh-desk`; `.env` `DECKPANEL_JH_DESK_HA_TOKEN` | E6/E7 access; the firmware; processes as jh | revoke in the HA user profile, create a new one, update 1Password and `.env`, re-provision that panel only |
 | HA admin token `HA_TOKEN` (`[api] home-assistant`) | `.env`, 1Password | processes as jh | used once to create the panel user; never on a panel; rotate on HA if it leaks |
 | OTA signing key (ed25519 seed) | private: 1Password Homelab `[api] deckpanel-ota-signing`, `.env` `DECKPANEL_OTA_SIGNING_KEY`; public: compiled into the firmware (`ota-pubkey.hex`) | seed: any process running as jh on the Mac; public: anyone | new key pair, new firmware flashed over USB (the old image only trusts the old key) |
-| `ssh homelab-ha` key (1Password `[ssh] homelab-home-assistant`) | 1Password SSH agent | the agent's holder; can write the config at E12 | rotate in 1Password and on the HA host |
+| `ssh homelab-ha` key (1Password `[ssh] homelab-home-assistant`) | 1Password SSH agent | the agent's holder; root on the HA host (writes the config at E12, and far more) | rotate in 1Password and on the HA host |
 
 HA has no scoped tokens: the panel token grants whatever a non-admin HA user can
 do, which is almost every service and every state, including `button.kneipe_unlock`
@@ -53,9 +53,10 @@ do, which is almost every service and every state, including `button.kneipe_unlo
 - Invariant: `${HA_TOKEN}` is expanded only for URLs whose origin equals the HA
   origin in NVS, compared on a real URL parse that rejects userinfo; any other
   origin gets no token and fails the config check. Action requests and the config
-  fetch never follow redirects.
+  fetch never follow redirects; this is enforced by the HTTP client configuration
+  and code review only (no failing check is possible against HA).
 - Tests: `token_never_sent_to_foreign_origin`, `origin_rejects_userinfo`,
-  `origin_match_is_exact` (Task 4); no-redirect behaviour in Tasks 8 and 9.
+  `origin_match_is_exact` (Task 4); redirect config reviewed in Tasks 8 and 9.
 
 ### A2 Hostile config (size, encoding, TOML)
 - Threat: huge, non-UTF-8 or malformed config exhausts memory or replaces a good
@@ -71,18 +72,20 @@ do, which is almost every service and every state, including `button.kneipe_unlo
 ### A3 Unsigned or tampered firmware via OTA
 - Threat: someone on the network pushes their own image to `POST /ota`.
 - Invariant: an image is applied (`set_boot`) only after an ed25519 signature
-  verifies over its SHA-256 against the compiled-in public key. The OTA server
-  starts only after the running image is marked valid.
-- Tests: `tampered_image_rejected`, `wrong_key_rejected` (Task 5); device check
-  (Task 10).
+  verifies over its SHA-256 against the compiled-in public key. Boot order: the
+  listener binds first; while the running image is pending verification the
+  handler answers 503 and writes nothing; only after the image is marked valid
+  does `POST /ota` accept uploads.
+- Tests: `tampered_image_rejected`, `wrong_key_rejected` (Task 5); device checks
+  (Task 10), including an upload during the pending window -> 503.
 - Accepted: an unsigned upload still erases the inactive slot (flash wear);
   bounded by one-at-a-time and the receive timeout.
 
 ### A4 Bricking update
 - Threat: a signed but broken image leaves the panel unusable.
-- Invariant: bootloader rollback is on; a new image is marked valid only after the
-  display is up, Wi-Fi is connected and the OTA listener is started, otherwise the
-  next boot returns to the old slot.
+- Invariant: bootloader rollback is on; a new image is marked valid only once the
+  display is up, Wi-Fi is connected and the OTA listener is bound, otherwise the
+  next reset returns to the old slot.
 - Test: device check with the `rollback-test` image (Task 10).
 
 ### A5 Secrets in logs
@@ -93,18 +96,18 @@ do, which is almost every service and every state, including `button.kneipe_unlo
   prints the key; HTTP, WebSocket and httpd log level is INFO or lower (debug logs
   headers); the boot log contains neither token nor PSK.
 - Tests: `resolved_request_type_is_not_debug` (Task 4), `sign_never_prints_key`
-  (Task 5), `tools/test-provision.sh` (exists; no secret in a `bash -x` trace);
+  (Task 5), `tools/test-provision.sh` (extended in Task 8; no secret in a `bash -x` trace);
   log grep (count 0, never printed) in Task 8 and repeated in Task 9 with a wrong
   token and an HA 401.
 
 ### A6 MITM on the network (plain HTTP/WS, DHCP)
-- Accepted, pending Jay's confirmation. Same exposure as the Pi (HA on plain
+- Accepted (confirmed by Jay 2026-11-24). Same exposure as the Pi (HA on plain
   HTTP). An on-path attacker (including a rogue DHCP server) could read the token
   and state, or alter a config in flight. Blast radius: the non-admin token reaches
   nearly every service and state, including the door button. Revisit if HA gets TLS.
 
 ### A7 Physical USB or NVS readout
-- Accepted, pending Jay's confirmation (internal-only panels, no secure boot, no
+- Accepted (confirmed by Jay 2026-11-24; internal-only panels, no secure boot, no
   flash or NVS encryption). Worst case: the IoT PSK plus a non-admin HA token
   (same blast radius as A6), both rotatable. USB reflash with implant firmware is
   accepted too.
@@ -121,7 +124,8 @@ do, which is almost every service and every state, including `button.kneipe_unlo
 - Threat: an old, validly signed image with a known flaw is pushed to `POST /ota`.
 - Invariant: only a strictly greater `X.Y.Z` candidate is accepted
   (`ota::accept_version`, semver core only); an unparseable version fails closed.
-  The candidate version is read from the received (hashed) bytes (`esp_app_desc`),
+  Both versions come from `esp_app_desc` (the firmware declares `esp_app_desc!()`);
+  the candidate's is read from the received (hashed) bytes,
   checked after the signature verify, and both gate `set_boot`. A same-version
   reinstall goes over USB.
 - Tests: `older_version_rejected`, `same_version_rejected`,
@@ -135,7 +139,8 @@ do, which is almost every service and every state, including `button.kneipe_unlo
   `StateCache` ignores entity ids not referenced by the config; the firmware
   WebSocket buffer is limited to the same size.
 - Tests: `oversized_message_dropped`, `unreferenced_entity_ignored` (Task 5);
-  firmware buffer limit (Task 9).
+  firmware buffer limit (Task 9), which also logs the size of the first
+  `subscribe_entities` event to validate the 32 KiB cap.
 
 ## Not covered
 
@@ -146,8 +151,8 @@ do, which is almost every service and every state, including `button.kneipe_unlo
 
 ## Decisions
 
-1. Forged config calling any HA service at the HA origin: accepted, pending Jay's
-   confirmation. Same trust as A6 (anyone who can spoof HA can already MITM it);
+1. Forged config calling any HA service at the HA origin: accepted (confirmed by Jay
+   2026-11-24). Same trust as A6 (anyone who can spoof HA can already MITM it);
    limited by the dedicated non-admin HA user, which still reaches nearly every
    service and `button.kneipe_unlock`, like the Pi's admin token; pinning the
    config hash would defeat editing without a reflash.
