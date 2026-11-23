@@ -1,43 +1,41 @@
 use crate::config::schema::{AppConfig, ButtonConfig, PageConfig};
+use deckd_core::page::PageStack;
 use tracing::{debug, info};
 
 /// Manages the page stack and provides button lookups.
+///
+/// Thin wrapper over `deckd_core::page::PageStack` that adds logging.
 pub struct PageManager {
-    /// Stack of page IDs. Last element is the current page.
-    stack: Vec<String>,
-    home_page: String,
+    stack: PageStack,
 }
 
 impl PageManager {
     #[must_use]
     pub fn new(home_page: &str) -> Self {
         Self {
-            stack: vec![home_page.to_string()],
-            home_page: home_page.to_string(),
+            stack: PageStack::new(home_page),
         }
     }
 
     /// Get the current page ID.
     #[must_use]
     pub fn current_page(&self) -> &str {
-        self.stack
-            .last()
-            .map_or(self.home_page.as_str(), String::as_str)
+        self.stack.current()
     }
 
     /// Navigate to a page by ID, pushing onto the stack.
     pub fn navigate_to(&mut self, page_id: &str) {
         info!("navigate: {} → {page_id}", self.current_page());
-        self.stack.push(page_id.to_string());
+        self.stack.navigate_to(page_id);
     }
 
     /// Go back one page. Returns true if the page changed.
     pub fn go_back(&mut self) -> bool {
-        if self.stack.len() <= 1 {
+        let from = self.current_page().to_string();
+        if !self.stack.back() {
             debug!("already at home page, cannot go back");
             return false;
         }
-        let from = self.stack.remove(self.stack.len() - 1);
         info!("navigate back: {from} → {}", self.current_page());
         true
     }
@@ -45,8 +43,7 @@ impl PageManager {
     /// Reset to home page.
     pub fn go_home(&mut self) {
         info!("navigate home");
-        self.stack.clear();
-        self.stack.push(self.home_page.clone());
+        self.stack.home();
     }
 
     /// Look up the current page config.
@@ -58,15 +55,12 @@ impl PageManager {
     /// Look up a button config by key index on the current page.
     #[must_use]
     pub fn button_for_key<'a>(&self, config: &'a AppConfig, key: u8) -> Option<&'a ButtonConfig> {
-        self.current_page_config(config)?
-            .buttons
-            .iter()
-            .find(|b| b.key == key)
+        self.stack.button_for_key(config, key)
     }
 
     /// Update home page (e.g., after config reload).
     pub fn set_home_page(&mut self, home: &str) {
-        self.home_page = home.to_string();
+        self.stack.set_home(home);
     }
 }
 
@@ -74,24 +68,18 @@ impl PageManager {
 mod tests {
     use super::*;
 
+    /// The wrapper delegates to the core stack; the stack logic itself is
+    /// tested in `deckd-core`.
     #[test]
-    fn navigation_stack() {
+    fn wrapper_delegates_navigation() {
         let mut pm = PageManager::new("home");
-        assert_eq!(pm.current_page(), "home");
-
         pm.navigate_to("lights");
         assert_eq!(pm.current_page(), "lights");
-
-        pm.navigate_to("scenes");
-        assert_eq!(pm.current_page(), "scenes");
-
         assert!(pm.go_back());
-        assert_eq!(pm.current_page(), "lights");
-
+        assert_eq!(pm.current_page(), "home");
+        assert!(!pm.go_back());
+        pm.navigate_to("scenes");
         pm.go_home();
         assert_eq!(pm.current_page(), "home");
-
-        // Can't go back from home.
-        assert!(!pm.go_back());
     }
 }

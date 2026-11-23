@@ -9,6 +9,7 @@
 pub mod config;
 pub mod error;
 pub mod layout;
+pub mod page;
 pub mod render;
 pub mod schema;
 pub mod view;
