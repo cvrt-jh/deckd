@@ -1,0 +1,362 @@
+//! Panel config check and HA token scope (threat model A1, A2, A5).
+//!
+//! The panel fetches its config over plain HTTP from HA's `/local/` folder,
+//! which anyone who can write there (or sit on the path) can forge. Before a
+//! config replaces the cached one, [`check_panel_config`] rejects everything
+//! the panel cannot or must not run. At press time [`resolve_http`] puts the
+//! HA token into a request, and only into one bound for the HA origin.
+
+use std::cell::Cell;
+use std::collections::BTreeSet;
+
+use deckd_core::config::{expand_vars, parse};
+use deckd_core::layout::Layout;
+use deckd_core::render::text::font_available;
+use deckd_core::schema::{ActionConfig, AppConfig, ButtonConfig};
+use url::Url;
+
+/// Largest config the panel accepts. deckd's config is about 8 KiB; 32 KiB
+/// leaves room for NVS to write the new blob before erasing the old one in
+/// the 128 KiB `panelcfg` partition.
+pub const MAX_CONFIG_BYTES: usize = 32_768;
+
+/// Name of the variable that carries the HA URL from NVS.
+const HA_URL_VAR: &str = "HA_URL";
+/// Name of the variable replaced by the HA token at press time.
+const HA_TOKEN_VAR: &str = "HA_TOKEN";
+
+/// Why a config, an HA URL or a request was rejected.
+///
+/// Messages name the page and key, never a header value, body or token.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PanelError {
+    /// The config is larger than [`MAX_CONFIG_BYTES`].
+    #[error("config is {len} bytes, the limit is {MAX_CONFIG_BYTES}")]
+    TooLarge {
+        /// Size of the rejected config in bytes.
+        len: usize,
+    },
+    /// The config is not valid UTF-8.
+    #[error("config is not valid UTF-8")]
+    NotUtf8,
+    /// The HA URL from NVS is not a plain `http`/`https` origin.
+    #[error("HA URL is not an http(s) URL with a host and without userinfo")]
+    HaUrl,
+    /// TOML syntax, schema or deckd validation error.
+    #[error("{0}")]
+    Parse(String),
+    /// The panel only has the 4x4 grid.
+    #[error("layout \"{found}\" is not supported, the panel needs \"4x4\"")]
+    Layout {
+        /// Layout name found in the config.
+        found: &'static str,
+    },
+    /// The panel has no shell.
+    #[error("page '{page}' key {key}: shell actions are not supported on the panel")]
+    ShellAction {
+        /// Page id.
+        page: String,
+        /// Button key.
+        key: u8,
+    },
+    /// The panel has no icon files.
+    #[error("page '{page}' key {key}: icons are not supported on the panel")]
+    Icon {
+        /// Page id.
+        page: String,
+        /// Button key.
+        key: u8,
+    },
+    /// A button font that this firmware does not embed.
+    #[error("page '{page}' key {key}: font \"{font}\" is not embedded in the firmware")]
+    FontUnavailable {
+        /// Page id.
+        page: String,
+        /// Button key.
+        key: u8,
+        /// Font name from the config.
+        font: String,
+    },
+    /// A `defaults.font` that this firmware does not embed.
+    #[error("defaults: font \"{font}\" is not embedded in the firmware")]
+    DefaultFontUnavailable {
+        /// Font name from the config.
+        font: String,
+    },
+    /// An http action uses the HA token for a URL outside the HA origin.
+    #[error("page '{page}' key {key}: the HA token is only allowed for the HA origin")]
+    ForeignTokenUse {
+        /// Page id.
+        page: String,
+        /// Button key.
+        key: u8,
+    },
+    /// An http action URL that does not parse.
+    #[error("page '{page}' key {key}: the action URL is not a valid URL")]
+    InvalidUrl {
+        /// Page id.
+        page: String,
+        /// Button key.
+        key: u8,
+    },
+    /// [`resolve_http`]: the token was requested for a URL outside the HA
+    /// origin; no request is built.
+    #[error("the HA token is only allowed for the HA origin")]
+    TokenScope,
+    /// [`resolve_http`]: the request URL does not parse.
+    #[error("the request URL is not a valid URL")]
+    RequestUrl,
+    /// [`resolve_http`] was given an action that is not `http`.
+    #[error("not an http action")]
+    NotHttp,
+}
+
+/// Scheme, host and port of the HA URL, the only origin the token may go to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HaOrigin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+impl HaOrigin {
+    /// Parse the HA URL from NVS.
+    ///
+    /// # Errors
+    /// [`PanelError::HaUrl`] unless the URL parses, is `http` or `https`, has
+    /// a host and carries no userinfo.
+    pub fn parse(url: &str) -> Result<Self, PanelError> {
+        let parsed = Url::parse(url).map_err(|_| PanelError::HaUrl)?;
+        Self::from_url(&parsed).ok_or(PanelError::HaUrl)
+    }
+
+    fn from_url(url: &Url) -> Option<Self> {
+        if !url.username().is_empty() || url.password().is_some() {
+            return None;
+        }
+        let scheme = url.scheme();
+        if scheme != "http" && scheme != "https" {
+            return None;
+        }
+        Some(Self {
+            scheme: scheme.to_string(),
+            host: url.host_str()?.to_string(),
+            port: url.port_or_known_default()?,
+        })
+    }
+
+    /// Whether `url` parses to exactly this origin: same scheme, host and
+    /// port (default ports normalized), and no userinfo.
+    #[must_use]
+    pub fn matches(&self, url: &str) -> bool {
+        Url::parse(url).is_ok_and(|parsed| self.matches_url(&parsed))
+    }
+
+    fn matches_url(&self, url: &Url) -> bool {
+        Self::from_url(url).as_ref() == Some(self)
+    }
+}
+
+/// The HA long-lived access token. Deliberately has no `Debug`, `Display`,
+/// `Clone` or `PartialEq`, so it cannot end up in a log line or an error.
+pub struct HaToken(String);
+
+impl HaToken {
+    /// Wrap a token read from NVS.
+    #[must_use]
+    pub fn new(token: String) -> Self {
+        Self(token)
+    }
+
+    /// The token text. Use it only to build the request that goes to HA
+    /// (the `Authorization` header or the WebSocket auth message), never for
+    /// logging or display.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+/// An http action ready to send, with the token filled in. No `Debug`,
+/// `Display` or `Clone`: it may hold the token.
+pub struct ResolvedRequest {
+    /// HTTP method as written in the config.
+    pub method: String,
+    /// The URL in the normalized form that was checked against the origin.
+    pub url: String,
+    /// Headers sorted by name.
+    pub headers: Vec<(String, String)>,
+    /// Request body.
+    pub body: Option<String>,
+}
+
+/// Check a fetched config before it replaces the cached one.
+///
+/// `${HA_URL}` is expanded to `ha_url`; `${HA_TOKEN}` stays a placeholder
+/// for [`resolve_http`]. Size, encoding, the HA URL and the TOML parse are
+/// checked first and stop the check; after that every error is collected.
+///
+/// # Errors
+/// All reasons the config is unusable on the panel, each naming its page
+/// and key where it has one.
+pub fn check_panel_config(bytes: &[u8], ha_url: &str) -> Result<AppConfig, Vec<PanelError>> {
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err(vec![PanelError::TooLarge { len: bytes.len() }]);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| vec![PanelError::NotUtf8])?;
+    let origin = HaOrigin::parse(ha_url).map_err(|e| vec![e])?;
+    let expanded = expand_vars(text, |name| {
+        (name == HA_URL_VAR).then(|| ha_url.to_string())
+    });
+    let cfg = parse(&expanded).map_err(|e| vec![PanelError::Parse(e.to_string())])?;
+
+    let mut errors = Vec::new();
+    if cfg.deckd.layout != Layout::Grid4x4 {
+        errors.push(PanelError::Layout {
+            found: cfg.deckd.layout.name(),
+        });
+    }
+    if !font_available(&cfg.deckd.defaults.font) {
+        errors.push(PanelError::DefaultFontUnavailable {
+            font: cfg.deckd.defaults.font.clone(),
+        });
+    }
+
+    let mut page_ids: Vec<&String> = cfg.pages.keys().collect();
+    page_ids.sort();
+    for page_id in page_ids {
+        for button in &cfg.pages[page_id].buttons {
+            check_button(page_id, button, &origin, &mut errors);
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(cfg)
+    } else {
+        Err(errors)
+    }
+}
+
+fn check_button(
+    page: &str,
+    button: &ButtonConfig,
+    origin: &HaOrigin,
+    errors: &mut Vec<PanelError>,
+) {
+    let page = page.to_string();
+    let key = button.key;
+    if button.icon.is_some() {
+        errors.push(PanelError::Icon {
+            page: page.clone(),
+            key,
+        });
+    }
+    if let Some(font) = &button.font {
+        if !font_available(font) {
+            errors.push(PanelError::FontUnavailable {
+                page: page.clone(),
+                key,
+                font: font.clone(),
+            });
+        }
+    }
+    match &button.on_press {
+        Some(ActionConfig::Shell { .. }) => errors.push(PanelError::ShellAction { page, key }),
+        Some(action @ ActionConfig::Http { .. }) => {
+            // Run the same resolution the panel runs at press time, with a
+            // probe token, so the check and the runtime cannot disagree.
+            let probe = HaToken::new("probe.token.value".to_string());
+            match resolve_http(action, origin, &probe) {
+                Ok(_) => {}
+                Err(PanelError::TokenScope) => {
+                    errors.push(PanelError::ForeignTokenUse { page, key });
+                }
+                Err(_) => errors.push(PanelError::InvalidUrl { page, key }),
+            }
+        }
+        Some(ActionConfig::Navigate { .. } | ActionConfig::Back | ActionConfig::Home) | None => {}
+    }
+}
+
+/// Fill the token into an http action and build the request.
+///
+/// Both `${HA_TOKEN}` and `$HA_TOKEN` (deckd's variable syntax) in the URL,
+/// a header value or the body count as a token use. A request with a token
+/// use is built only when the URL before and after substitution both parse
+/// to the HA origin; the URL is returned in its normalized serialization, so
+/// the HTTP client sends exactly what was checked.
+///
+/// # Errors
+/// [`PanelError::TokenScope`] for a token use outside the HA origin (also
+/// when the URL does not parse), [`PanelError::RequestUrl`] for an
+/// unparseable URL without a token use, [`PanelError::NotHttp`] for other
+/// actions.
+pub fn resolve_http(
+    action: &ActionConfig,
+    origin: &HaOrigin,
+    token: &HaToken,
+) -> Result<ResolvedRequest, PanelError> {
+    let ActionConfig::Http {
+        method,
+        url,
+        headers,
+        body,
+    } = action
+    else {
+        return Err(PanelError::NotHttp);
+    };
+
+    let used = Cell::new(false);
+    let fill = |text: &str| {
+        expand_vars(text, |name| {
+            (name == HA_TOKEN_VAR).then(|| {
+                used.set(true);
+                token.expose().to_string()
+            })
+        })
+    };
+    let filled_url = fill(url);
+    let mut filled_headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|(name, value)| (name.clone(), fill(value)))
+        .collect();
+    filled_headers.sort();
+    let filled_body = body.as_deref().map(fill);
+    let token_used = used.get();
+
+    let Ok(parsed) = Url::parse(&filled_url) else {
+        return Err(if token_used {
+            PanelError::TokenScope
+        } else {
+            PanelError::RequestUrl
+        });
+    };
+    if token_used && !(origin.matches(url) && origin.matches_url(&parsed)) {
+        return Err(PanelError::TokenScope);
+    }
+
+    Ok(ResolvedRequest {
+        method: method.clone(),
+        url: parsed.into(),
+        headers: filled_headers,
+        body: filled_body,
+    })
+}
+
+/// Every HA entity the config reads, over all pages: `state_entity`,
+/// `label_entity` and `count_entities`.
+#[must_use]
+pub fn referenced_entities(cfg: &AppConfig) -> BTreeSet<String> {
+    cfg.pages
+        .values()
+        .flat_map(|page| &page.buttons)
+        .flat_map(|button| {
+            button
+                .state_entity
+                .iter()
+                .chain(&button.label_entity)
+                .chain(&button.count_entities)
+        })
+        .cloned()
+        .collect()
+}

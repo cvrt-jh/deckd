@@ -1,0 +1,13 @@
+# The panel has no shell; a shell action must fail the check.
+[deckd]
+layout = "4x4"
+
+[deckd.defaults]
+font = "jb-bold"
+
+[pages.home]
+
+[[pages.home.buttons]]
+key = 3
+label = "Reboot"
+on_press = { action = "shell", command = "sudo reboot" }

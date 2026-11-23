@@ -11,6 +11,10 @@ deckd-core = { path = "../core", default-features = false, features = [
     "font-jb-extrabold",
 ] }
 thiserror = "2"
+url = "2"
+
+[dev-dependencies]
+static_assertions = "1"
 
 [lints.rust]
 unsafe_code = "forbid"

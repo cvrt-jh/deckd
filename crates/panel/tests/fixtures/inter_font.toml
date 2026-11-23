@@ -1,0 +1,13 @@
+# A font the firmware does not embed (a family deckd never had).
+[deckd]
+layout = "4x4"
+
+[deckd.defaults]
+font = "jb-bold"
+
+[pages.home]
+
+[[pages.home.buttons]]
+key = 5
+label = "Inter"
+font = "inter"

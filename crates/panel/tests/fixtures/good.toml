@@ -1,0 +1,46 @@
+# A valid panel config: 4x4 grid, embedded fonts only, the token only for HA.
+[deckd]
+layout = "4x4"
+home_page = "home"
+
+[deckd.defaults]
+font = "jb-bold"
+
+[pages.home]
+name = "Home"
+
+[[pages.home.buttons]]
+key = 0
+label = "Desk"
+font = "jb-extrabold"
+state_entity = "switch.desk_lamp"
+on_press = { action = "http", method = "POST", url = "${HA_URL}/api/services/switch/toggle", headers = { Authorization = "Bearer ${HA_TOKEN}", "Content-Type" = "application/json" }, body = '{"entity_id": "switch.desk_lamp"}' }
+
+[[pages.home.buttons]]
+key = 1
+label = "{value} C"
+label_entity = "sensor.office_temperature"
+
+[[pages.home.buttons]]
+key = 2
+label = "Lights {count}/{total}"
+count_entities = ["light.ceiling", "light.shelf"]
+on_press = { action = "navigate", page = "lights" }
+
+[[pages.home.buttons]]
+key = 15
+label = "Webhook"
+on_press = { action = "http", method = "POST", url = "http://n8n.local/webhook/desk" }
+
+[pages.lights]
+name = "Lights"
+
+[[pages.lights.buttons]]
+key = 0
+label = "Ceiling"
+state_entity = "light.ceiling"
+on_press = { action = "http", method = "POST", url = "${HA_URL}/api/services/light/toggle?token=${HA_TOKEN}" }
+
+[[pages.lights.buttons]]
+key = 15
+on_press = { action = "back" }

