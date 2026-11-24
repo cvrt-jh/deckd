@@ -178,8 +178,11 @@ pub fn start(wifi_up: Arc<AtomicBool>) -> Result<()> {
         max_uri_handlers: 1,
         max_resp_headers: 4,
         backlog_conn: 2,
-        // Never close the socket of a running upload for a newcomer.
-        lru_purge_enable: false,
+        // With both sockets taken, a new connection closes the least
+        // recently used one, so idle connections cannot lock the listener
+        // out. ESP-IDF skips sessions that run an async request (the upload
+        // on the `ota` thread; httpd_sess.c, HTTPD_TASK_FIND_LOWEST_LRU).
+        lru_purge_enable: true,
         recv_wait_timeout: RECV_TIMEOUT_S,
         send_wait_timeout: 5,
         ..Default::default()
