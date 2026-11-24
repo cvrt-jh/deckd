@@ -6,9 +6,11 @@
 //! worker -> UI loop. After the first Wi-Fi connect the UI fetches the config
 //! from HA and `check_panel_config`s it: on success it is cached and
 //! rendered, on failure the cached one stays and a red banner
-//! `config: <first error>` covers the top key row for 10 s. Without
-//! settings the `settings: ...` banner stays up for good and no network
-//! thread starts.
+//! `config: <first error>` covers the top key row for 10 s. A long press
+//! reloads the config and confirms it with a grey banner for 2 s
+//! (`config: reloading ...`, then `config: reloaded` or `config: up to
+//! date`); the boot fetch shows only errors. Without settings the
+//! `settings: ...` banner stays up for good and no network thread starts.
 //!
 //! Threads (all joined by `std::sync::mpsc`):
 //! - UI (main task, 32 KiB): display, touch, gestures, idle, pages, state
@@ -35,6 +37,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc};
 
 use anyhow::{Context as _, Result};
+use deckd_panel_logic::banner::BannerSpec;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::delay::FreeRtos;
 use esp_idf_svc::hal::peripherals::Peripherals;
@@ -153,7 +156,7 @@ fn run() -> Result<()> {
                 ui_tx.clone(),
             ) {
                 log::error!("wifi: {err:#}");
-                ui.show_banner(&format!("wifi: {err:#}"));
+                ui.show_banner(&BannerSpec::error(&format!("wifi: {err:#}")));
             }
             // After the display and the Wi-Fi driver: binds the listener,
             // marks the image valid once Wi-Fi is connected.

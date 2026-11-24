@@ -20,6 +20,9 @@ use deckd_core::page::PageStack;
 use deckd_core::render::text::render_text;
 use deckd_core::render::{render_blank, render_button};
 use deckd_core::schema::{ActionConfig, AppConfig};
+use deckd_panel_logic::banner::{
+    reloading_banner, result_banner, BannerSpec, BannerStyle, FetchOutcome, FetchSource,
+};
 use deckd_panel_logic::config::{check_panel_config, referenced_entities};
 use deckd_panel_logic::hw::wrap_text;
 use deckd_panel_logic::input::{Gesture, Idle, PressTracker, TouchOutcome};
@@ -41,10 +44,8 @@ const LAYOUT: Layout = Layout::Grid4x4;
 const LOOP_MS: u32 = 20;
 /// Backlight while the panel is in use.
 const FULL_PCT: u8 = 100;
-/// How long an error banner stays up.
-const BANNER_DURATION: Duration = Duration::from_secs(10);
-/// Banner text: white `jb-bold` on dark red, wrapped to the top key row.
-const BANNER_TEXT_COLOR: &str = "#FFFFFF";
+/// Banner text: `jb-bold`, wrapped to the top key row (colors and durations
+/// per style are in `deckd_panel_logic::banner`).
 const BANNER_FONT: &str = "jb-bold";
 const BANNER_FONT_SIZE: f32 = 18.0;
 /// About 11 px per character at 18 px: 40 fit 480 px with a margin.
@@ -85,7 +86,7 @@ struct Links {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Banner {
     Hidden,
-    Until(Instant),
+    Until(Instant, BannerStyle),
     /// Settings are missing: the banner is all the panel can show.
     Permanent,
 }
@@ -221,10 +222,10 @@ impl Ui {
                 UiEvent::WifiUp => {
                     if !self.fetched {
                         self.fetched = true;
-                        self.refresh();
+                        self.refresh(FetchSource::Boot);
                     }
                 }
-                UiEvent::WifiError(msg) => self.show_banner(&msg),
+                UiEvent::WifiError(msg) => self.show_banner(&BannerSpec::error(&msg)),
                 UiEvent::HaConnected(up) => {
                     if self.states.connected() != up {
                         log::info!("ui: status dot {}", if up { "green" } else { "red" });
@@ -336,7 +337,9 @@ impl Ui {
             return;
         }
         log::info!("ui: long press, reloading the config");
-        self.refresh();
+        // The fetch blocks for up to 10 s: say so first.
+        self.show_banner(&reloading_banner());
+        self.refresh(FetchSource::LongPress);
     }
 
     fn update_backlight(&mut self, now: u64) {
@@ -371,20 +374,34 @@ impl Ui {
         }
     }
 
-    /// Fetch the config from HA; a changed config that passes the check is
-    /// cached and applied, otherwise the current one stays and the first
-    /// error shows in the banner.
-    fn refresh(&mut self) {
-        let Some(settings) = self.settings.clone() else {
+    /// Fetch and apply the config, then show the banner for the outcome:
+    /// the first error, or for a long press `reloaded` / `up to date`.
+    fn refresh(&mut self, source: FetchSource) {
+        if self.settings.is_none() {
             return;
+        }
+        let outcome = self.fetch_and_apply();
+        if !matches!(outcome, FetchOutcome::Failed(_)) {
+            // A fetch that worked clears an earlier error banner.
+            self.hide_banner();
+        }
+        if let Some(spec) = result_banner(source, &outcome) {
+            self.show_banner(&spec);
+        }
+    }
+
+    /// Fetch the config from HA; a changed config that passes the check is
+    /// cached and applied, otherwise the current one stays.
+    fn fetch_and_apply(&mut self) -> FetchOutcome {
+        let Some(settings) = self.settings.clone() else {
+            return FetchOutcome::Failed("config: no settings".to_string());
         };
         let bytes = match fetch::config(&settings) {
             Ok(bytes) => bytes,
             Err(err) => {
                 let msg = format!("config: {err:#}");
                 log::error!("{msg}");
-                self.show_banner(&msg);
-                return;
+                return FetchOutcome::Failed(msg);
             }
         };
         let config = match check_panel_config(&bytes, &settings.ha_url) {
@@ -396,8 +413,7 @@ impl Ui {
                 let first = errors
                     .first()
                     .map_or_else(|| "rejected".to_string(), ToString::to_string);
-                self.show_banner(&format!("config: {first}"));
-                return;
+                return FetchOutcome::Failed(format!("config: {first}"));
             }
         };
         log::info!(
@@ -406,10 +422,9 @@ impl Ui {
             config.pages.len(),
             config.deckd.home_page
         );
-        self.hide_banner();
         if self.cached.as_deref() == Some(bytes.as_slice()) {
             log::info!("config: unchanged, cache kept");
-            return;
+            return FetchOutcome::Unchanged;
         }
         if let Some(store) = &self.store {
             match config_store::store(store, &bytes) {
@@ -418,6 +433,7 @@ impl Ui {
             }
         }
         self.apply_config(config, bytes);
+        FetchOutcome::Changed
     }
 
     /// Switch to `config`: new referenced set (state cache and HA
@@ -437,34 +453,43 @@ impl Ui {
         self.dirty = true;
     }
 
-    /// Show `text` over the top key row for 10 s.
-    pub fn show_banner(&mut self, text: &str) {
-        if self.banner == Banner::Permanent {
+    /// Show `spec` over the top key row for its style's duration. A
+    /// permanent banner stays, and an info never replaces an error.
+    pub fn show_banner(&mut self, spec: &BannerSpec) {
+        let current = match self.banner {
+            Banner::Permanent => return,
+            Banner::Until(_, style) => Some(style),
+            Banner::Hidden => None,
+        };
+        if !spec.style.may_replace(current) {
             return;
         }
-        match draw_banner(&mut self.display, text) {
-            Ok(()) => self.banner = Banner::Until(Instant::now() + BANNER_DURATION),
+        match draw_banner(&mut self.display, spec) {
+            Ok(()) => {
+                let duration = Duration::from_millis(spec.duration_ms());
+                self.banner = Banner::Until(Instant::now() + duration, spec.style);
+            }
             Err(err) => log::error!("display: banner: {err:#}"),
         }
     }
 
-    /// Show `text` over the top key row for good (no settings).
+    /// Show `text` as an error over the top key row for good (no settings).
     pub fn show_permanent_banner(&mut self, text: &str) {
-        match draw_banner(&mut self.display, text) {
+        match draw_banner(&mut self.display, &BannerSpec::error(text)) {
             Ok(()) => self.banner = Banner::Permanent,
             Err(err) => log::error!("display: banner: {err:#}"),
         }
     }
 
     fn hide_banner(&mut self) {
-        if matches!(self.banner, Banner::Until(_)) {
+        if matches!(self.banner, Banner::Until(..)) {
             self.banner = Banner::Hidden;
             self.invalidate(TOP_ROW);
         }
     }
 
     fn expire_banner(&mut self) {
-        if let Banner::Until(until) = self.banner {
+        if let Banner::Until(until, _) = self.banner {
             if Instant::now() >= until {
                 self.hide_banner();
             }
@@ -570,8 +595,9 @@ fn paint_dot(pixmap: &mut Pixmap, rect: Rect, connected: bool) -> Result<()> {
     Ok(())
 }
 
-/// A dark red bar over the whole top key row with `text` wrapped in it.
-fn draw_banner(display: &mut Display, text: &str) -> Result<()> {
+/// A bar over the whole top key row (colored per style) with the text
+/// wrapped in it.
+fn draw_banner(display: &mut Display, spec: &BannerSpec) -> Result<()> {
     let rect = Rect {
         x: 0,
         y: 0,
@@ -580,12 +606,13 @@ fn draw_banner(display: &mut Display, text: &str) -> Result<()> {
     };
     let mut pixmap =
         Pixmap::new(u32::from(rect.w), u32::from(rect.h)).context("banner: allocate pixmap")?;
-    pixmap.fill(Color::from_rgba8(0xB7, 0x1C, 0x1C, 0xFF));
-    let lines = wrap_text(text, BANNER_CHARS, BANNER_LINES).join("\n");
+    let (r, g, b) = spec.style.background();
+    pixmap.fill(Color::from_rgba8(r, g, b, 0xFF));
+    let lines = wrap_text(&spec.text, BANNER_CHARS, BANNER_LINES).join("\n");
     render_text(
         &mut pixmap,
         &lines,
-        BANNER_TEXT_COLOR,
+        spec.style.text_color(),
         BANNER_FONT_SIZE,
         BANNER_FONT,
     )

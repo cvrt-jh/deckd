@@ -2,6 +2,7 @@
 //! (`firmware/esp32-s3`, built for xtensa) calls into this crate; everything
 //! here runs and is tested on the host.
 
+pub mod banner;
 pub mod config;
 pub mod fetch;
 pub mod ha;
