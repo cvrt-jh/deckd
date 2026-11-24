@@ -32,6 +32,7 @@ use crate::actions::{Actions, Job};
 use crate::display::{Display, SCREEN};
 use crate::ha_ws::Command;
 use crate::settings::Settings;
+use crate::stack::StackWatch;
 use crate::touch::Touch;
 use crate::{config_store, fetch};
 
@@ -192,7 +193,9 @@ impl Ui {
 
     /// The loop: events, touch, holds, backlight, banner, keys; every 20 ms.
     pub fn run(&mut self) -> ! {
+        let mut stack = StackWatch::new("ui");
         loop {
+            stack.tick();
             self.handle_events();
             self.handle_touch();
             let now = self.now_ms();
@@ -300,20 +303,23 @@ impl Ui {
                 self.dirty = true;
             }
             Some(action @ ActionConfig::Http { .. }) => {
-                // Only on/off entities flip at once; for anything else the
-                // key waits for HA's push.
+                let queued =
+                    if let Some(actions) = self.links.as_ref().and_then(|l| l.actions.as_ref()) {
+                        actions.submit(Job {
+                            label: format!("page '{page}' key {key}"),
+                            action: action.clone(),
+                        })
+                    } else {
+                        log::warn!("action: page '{page}' key {key}: no action worker");
+                        false
+                    };
+                // Only a queued action flips the key, and only for on/off
+                // entities; anything else waits for HA's push.
                 if let Some(entity) = button.state_entity.as_deref() {
-                    if is_toggle_entity(entity) {
+                    if queued && is_toggle_entity(entity) {
                         self.states.press(entity, now);
                         self.dirty = true;
                     }
-                }
-                match self.links.as_ref().and_then(|l| l.actions.as_ref()) {
-                    Some(actions) => actions.submit(Job {
-                        label: format!("page '{page}' key {key}"),
-                        action: action.clone(),
-                    }),
-                    None => log::warn!("action: page '{page}' key {key}: no action worker"),
                 }
             }
             // `check_panel_config` rejects shell actions.
