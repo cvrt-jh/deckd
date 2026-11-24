@@ -718,3 +718,17 @@ fn request_drops_config_content_length() {
     .expect("resolves");
     assert_eq!(no_body.content_length(), 0);
 }
+
+#[test]
+fn border_width_up_to_four_is_accepted_and_five_rejected() {
+    let with = |w: u32| {
+        format!(
+            "[deckd]\nlayout = \"4x4\"\n\n[deckd.defaults]\nfont = \"jb-bold\"\nborder_width = {w}\n"
+        )
+    };
+    let cfg = check(&with(4)).expect("border_width 4 is accepted");
+    assert_eq!(cfg.deckd.defaults.border_width, 4);
+    assert_eq!(errors(&with(5)), vec![PanelError::BorderWidth { width: 5 }]);
+    let msg = PanelError::BorderWidth { width: 5 }.to_string();
+    assert!(msg.contains("border_width") && msg.contains('4'), "{msg}");
+}

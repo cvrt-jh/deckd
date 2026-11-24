@@ -53,6 +53,7 @@ background = "#1a1a2e"
 text_color = "#e0e0e0"
 font_size = 14
 font = "jb-regular"
+border_width = 0  # px outline in the key's text color while inactive; 0 = none (panel: max 4)
 
 [pages.home]
 name = "Home"

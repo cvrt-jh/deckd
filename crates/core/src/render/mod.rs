@@ -83,6 +83,12 @@ pub fn render_button<S: BuildHasher>(
     let any_active =
         !button.count_entities.is_empty() && count_active(&button.count_entities, states) > 0;
 
+    let active_fill = if entity_on {
+        button.on_background.is_some()
+    } else {
+        any_active && button.active_background.is_some()
+    };
+
     let bg = if entity_on {
         button
             .on_background
@@ -129,6 +135,10 @@ pub fn render_button<S: BuildHasher>(
     let font_name = button.font.as_deref().unwrap_or(&defaults.font);
 
     let mut pm = create_canvas(bg, key_px)?;
+
+    if defaults.border_width > 0 && !active_fill {
+        canvas::draw_border(&mut pm, text_color, defaults.border_width)?;
+    }
 
     if let Some(icon_pm) = icon {
         let x = icon_x(key_px, icon_pm.width())?;
@@ -231,6 +241,130 @@ mod tests {
             channel_sum(&active, 1) > channel_sum(&idle, 1),
             "active folder must render greener than idle"
         );
+    }
+
+    const AMBER: [u8; 4] = [0xFF, 0xC1, 0x07, 0xFF];
+    const BLACK: [u8; 4] = [0, 0, 0, 0xFF];
+
+    fn px(pm: &Pixmap, x: u32, y: u32) -> [u8; 4] {
+        let p = pm.pixel(x, y).expect("pixel in range");
+        [p.red(), p.green(), p.blue(), p.alpha()]
+    }
+
+    fn bordered_defaults(width: u32) -> ButtonDefaults {
+        ButtonDefaults {
+            border_width: width,
+            ..ButtonDefaults::default()
+        }
+    }
+
+    /// An empty-label button so only the outline can paint the edge.
+    fn plain_button() -> crate::schema::ButtonConfig {
+        let mut b = button_with_label("x", None);
+        b.label = None;
+        b.background = Some("#000000".into());
+        b.text_color = Some("#FFC107".into());
+        b
+    }
+
+    #[test]
+    fn border_one_px_paints_all_edges_in_the_text_color() {
+        for key_px in [114_u32, 72] {
+            let last = key_px - 1;
+            let mid = key_px / 2;
+            let pm = render_button(
+                &plain_button(),
+                &bordered_defaults(1),
+                &HashMap::new(),
+                key_px,
+                None,
+            )
+            .unwrap();
+            for (x, y) in [
+                (0, 0),
+                (last, 0),
+                (0, last),
+                (last, last),
+                (mid, 0),
+                (0, mid),
+            ] {
+                assert_eq!(px(&pm, x, y), AMBER, "edge pixel ({x},{y}) at {key_px}");
+            }
+            assert_eq!(px(&pm, 1, 1), BLACK);
+            assert_eq!(px(&pm, 2, mid), BLACK);
+        }
+    }
+
+    #[test]
+    fn border_zero_leaves_the_key_unchanged() {
+        let pm = render_button(
+            &plain_button(),
+            &bordered_defaults(0),
+            &HashMap::new(),
+            114,
+            None,
+        )
+        .unwrap();
+        assert_eq!(px(&pm, 0, 0), BLACK);
+    }
+
+    #[test]
+    fn border_two_px_covers_two_rings() {
+        let pm = render_button(
+            &plain_button(),
+            &bordered_defaults(2),
+            &HashMap::new(),
+            114,
+            None,
+        )
+        .unwrap();
+        assert_eq!(px(&pm, 1, 1), AMBER);
+        assert_eq!(px(&pm, 2, 2), BLACK);
+    }
+
+    #[test]
+    fn border_is_skipped_on_an_on_background_but_drawn_without_one() {
+        let mut button = plain_button();
+        button.state_entity = Some("light.a".into());
+        button.on_text_color = Some("#00FF00".into());
+        let mut states = HashMap::new();
+        states.insert("light.a".to_string(), "on".to_string());
+
+        button.on_background = Some("#112233".into());
+        let pm = render_button(&button, &bordered_defaults(1), &states, 114, None).unwrap();
+        assert_eq!(px(&pm, 0, 0), [0x11, 0x22, 0x33, 0xFF]);
+
+        button.on_background = None;
+        let pm = render_button(&button, &bordered_defaults(1), &states, 114, None).unwrap();
+        assert_eq!(px(&pm, 0, 0), [0, 0xFF, 0, 0xFF]);
+    }
+
+    #[test]
+    fn border_is_skipped_on_an_active_background_but_drawn_without_one() {
+        let mut button = plain_button();
+        button.count_entities = vec!["switch.a".into()];
+        button.active_text_color = Some("#00FFFF".into());
+        let mut states = HashMap::new();
+        states.insert("switch.a".to_string(), "on".to_string());
+
+        button.active_background = Some("#445566".into());
+        let pm = render_button(&button, &bordered_defaults(1), &states, 114, None).unwrap();
+        assert_eq!(px(&pm, 0, 0), [0x44, 0x55, 0x66, 0xFF]);
+
+        button.active_background = None;
+        let pm = render_button(&button, &bordered_defaults(1), &states, 114, None).unwrap();
+        assert_eq!(px(&pm, 0, 0), [0, 0xFF, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn border_takes_the_threshold_color() {
+        let mut button = button_with_label("{value}", Some("sensor.keller_temperature"));
+        button.thresholds = comfort_bands();
+        button.background = Some("#000000".into());
+        let mut states = HashMap::new();
+        states.insert("sensor.keller_temperature".to_string(), "27.2".to_string());
+        let pm = render_button(&button, &bordered_defaults(1), &states, 114, None).unwrap();
+        assert_eq!(px(&pm, 0, 0), [0xE5, 0x39, 0x35, 0xFF]);
     }
 
     #[test]

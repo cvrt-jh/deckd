@@ -55,6 +55,11 @@ pub struct ButtonDefaults {
     /// Font name, a `JetBrains` Mono Nerd weight ("jb-regular", "jb-bold", ...).
     #[serde(default = "default_font")]
     pub font: String,
+
+    /// Width in pixels of an outline in the key's text color, drawn while the
+    /// key shows no active fill. 0 (default) draws none.
+    #[serde(default)]
+    pub border_width: u32,
 }
 
 impl Default for ButtonDefaults {
@@ -64,6 +69,7 @@ impl Default for ButtonDefaults {
             text_color: default_text_color(),
             font_size: default_font_size(),
             font: default_font(),
+            border_width: 0,
         }
     }
 }

@@ -1,5 +1,5 @@
 use crate::error::CoreError;
-use tiny_skia::{Color, Pixmap, Transform};
+use tiny_skia::{Color, Paint, Pixmap, Rect, Transform};
 
 /// Create a square `key_px` x `key_px` pixmap filled with a solid color.
 ///
@@ -12,6 +12,34 @@ pub fn create_canvas(bg_hex: &str, key_px: u32) -> Result<Pixmap, CoreError> {
     let color = parse_hex_color(bg_hex)?;
     pixmap.fill(color);
     Ok(pixmap)
+}
+
+/// Draw an inset outline of `width` pixels around the whole pixmap.
+///
+/// Four filled pixel-aligned rects, so a 1 px line has no anti-aliasing blur.
+/// A `width` of half the key or more fills the whole key.
+///
+/// # Errors
+/// Returns `CoreError::Render` if the hex color is invalid.
+pub fn draw_border(pixmap: &mut Pixmap, color_hex: &str, width: u32) -> Result<(), CoreError> {
+    let mut paint = Paint::default();
+    paint.set_color(parse_hex_color(color_hex)?);
+    paint.anti_alias = false;
+
+    let too_big = || CoreError::Render("key too large for an outline".into());
+    let size = u16::try_from(pixmap.width()).map_err(|_| too_big())?;
+    let w = u16::try_from(width.min(pixmap.width())).map_err(|_| too_big())?;
+    let (size, w) = (f32::from(size), f32::from(w));
+    let rects = [
+        Rect::from_xywh(0.0, 0.0, size, w),
+        Rect::from_xywh(0.0, size - w, size, w),
+        Rect::from_xywh(0.0, 0.0, w, size),
+        Rect::from_xywh(size - w, 0.0, w, size),
+    ];
+    for rect in rects.into_iter().flatten() {
+        pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+    }
+    Ok(())
 }
 
 /// Composite a source pixmap onto the canvas at the given position.

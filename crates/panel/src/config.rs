@@ -21,6 +21,9 @@ use url::Url;
 /// the 128 KiB `panelcfg` partition.
 pub const MAX_CONFIG_BYTES: usize = 32_768;
 
+/// Widest key outline the panel accepts, in pixels.
+pub const MAX_BORDER_WIDTH: u32 = 4;
+
 /// Name of the variable that carries the HA URL from NVS.
 const HA_URL_VAR: &str = "HA_URL";
 /// Name of the variable replaced by the HA token at press time.
@@ -87,6 +90,12 @@ pub enum PanelError {
     DefaultFontUnavailable {
         /// Font name from the config.
         font: String,
+    },
+    /// A `defaults.border_width` above [`MAX_BORDER_WIDTH`].
+    #[error("defaults: border_width {width} is above the limit of {MAX_BORDER_WIDTH}")]
+    BorderWidth {
+        /// Width from the config.
+        width: u32,
     },
     /// An http action uses the HA token for a URL outside the HA origin.
     #[error("page '{page}' key {key}: the HA token is only allowed for the HA origin")]
@@ -352,6 +361,12 @@ pub fn check_panel_config(bytes: &[u8], ha_url: &str) -> Result<AppConfig, Vec<P
     if !font_available(&cfg.deckd.defaults.font) {
         errors.push(PanelError::DefaultFontUnavailable {
             font: cfg.deckd.defaults.font.clone(),
+        });
+    }
+
+    if cfg.deckd.defaults.border_width > MAX_BORDER_WIDTH {
+        errors.push(PanelError::BorderWidth {
+            width: cfg.deckd.defaults.border_width,
         });
     }
 

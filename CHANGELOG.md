@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `[deckd.defaults] border_width`: pixel outline in the key's text color while
+  the key shows no active fill (default 0 = none; the panel accepts up to 4)
 - `deckd-core` crate (`crates/core`): config schema, parsing, validation and env
   expansion, layout grids (3x5 and 4x4), and key rendering (tiny-skia, ab_glyph,
   embedded fonts) extracted from the daemon into a no-I/O library; the repo is
