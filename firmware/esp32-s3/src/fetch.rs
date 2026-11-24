@@ -10,12 +10,19 @@
 //! whatever `Content-Length` says; a body that ends before its
 //! `Content-Length` (or an unfinished chunked body) is an error.
 //!
-//! Time bound: connect and request use the 10 s socket timeout; before the
-//! headers and before every body read the socket timeout is set to the time
-//! left until 10 s after the start (at least 1 s), and no read starts after
-//! that point. The whole download therefore ends within 11 s. Name
-//! resolution is not covered (the HA URL is an IP address).
+//! Time bound, 10 s from the start: connect uses the 10 s socket timeout;
+//! before the headers and before every body read the socket timeout is set
+//! to the time left (at least 1 s), and no read starts after the deadline.
+//! That alone does not bound a server that drips bytes:
+//! `esp_http_client_fetch_headers` and `esp_http_client_read` loop until
+//! headers or buffer are complete, and the timeout only limits each single
+//! wait. So a watchdog thread shuts the socket down (`shutdown(SHUT_RDWR)`)
+//! at the deadline, which ends any blocked read; it is joined before the
+//! connection (and with it the socket) is dropped. Name resolution is not
+//! covered (the HA URL is an IP address).
 
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context as _, Result};
@@ -28,8 +35,10 @@ use esp_idf_svc::sys;
 
 use crate::settings::Settings;
 
-/// Overall deadline of a download (see the module docs for the bound).
+/// Overall deadline of a download.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
+/// Stack of the watchdog thread (it only waits and calls `shutdown`).
+const WATCHDOG_STACK: usize = 4096;
 
 /// Fetch the raw config bytes.
 ///
@@ -48,9 +57,50 @@ pub fn config(settings: &Settings) -> Result<Vec<u8>> {
     let start = Instant::now();
     conn.initiate_request(Method::Get, &url, &[])
         .with_context(|| format!("GET {url}"))?;
-    set_timeout_left(&conn, start)?;
-    conn.initiate_response()
-        .with_context(|| format!("GET {url}"))?;
+
+    // SAFETY: `conn.handle()` is the live client of `conn`, connected by
+    // `initiate_request`.
+    let socket = unsafe { sys::esp_http_client_get_socket(conn.handle()) };
+    if socket < 0 {
+        bail!("GET {url}: no socket");
+    }
+    let shut_rdwr = i32::try_from(sys::SHUT_RDWR).context("SHUT_RDWR out of range")?;
+    let (done, done_rx) = mpsc::channel::<()>();
+    let deadline = start + TIMEOUT;
+    let watchdog = thread::Builder::new()
+        .stack_size(WATCHDOG_STACK)
+        .spawn(move || {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match done_rx.recv_timeout(left) {
+                Err(RecvTimeoutError::Timeout) => {
+                    // SAFETY: the socket is open: `config` joins this thread
+                    // before `conn` (which owns the socket) is dropped.
+                    // `shutdown` only ends the transfer, it frees nothing.
+                    unsafe { sys::lwip_shutdown(socket, shut_rdwr) };
+                    true
+                }
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => false,
+            }
+        })
+        .context("start fetch watchdog")?;
+
+    let result = receive(&mut conn, start);
+    // Ends the watchdog's wait (Disconnected), then wait for it, all while
+    // `conn` still owns the socket.
+    drop(done);
+    let fired = watchdog
+        .join()
+        .map_err(|_| anyhow!("fetch watchdog panicked"))?;
+    if fired && result.is_err() {
+        bail!("timed out after {} s", TIMEOUT.as_secs());
+    }
+    result
+}
+
+/// Headers, status and body of the open request.
+fn receive(conn: &mut EspHttpConnection, start: Instant) -> Result<Vec<u8>> {
+    set_timeout_left(conn, start)?;
+    conn.initiate_response().context("read response headers")?;
     let status = conn.status();
     if status != 200 {
         bail!("HTTP {status}");
@@ -63,7 +113,7 @@ pub fn config(settings: &Settings) -> Result<Vec<u8>> {
     let chunked = unsafe { sys::esp_http_client_is_chunked_response(conn.handle()) };
     let body = read_capped(
         |buf: &mut [u8]| {
-            set_timeout_left(&conn, start)?;
+            set_timeout_left(conn, start)?;
             conn.read(buf).map_err(|e| anyhow!("read body: {e}"))
         },
         content_length,
@@ -76,6 +126,8 @@ pub fn config(settings: &Settings) -> Result<Vec<u8>> {
         }
         Err(CappedReadError::Read(err)) => return Err(err),
     };
+    // ESP-IDF also counts a body without Content-Length (until close) as
+    // chunked; its end is then the server's FIN.
     // SAFETY: as above.
     if chunked && !unsafe { sys::esp_http_client_is_complete_data_received(conn.handle()) } {
         bail!("chunked body incomplete");
