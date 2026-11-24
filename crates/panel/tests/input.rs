@@ -8,9 +8,67 @@ const K0: (u16, u16) = (60, 60);
 const K1: (u16, u16) = (180, 60);
 const GAP: (u16, u16) = (1, 1);
 
+/// A tracker that already saw an untouched sample, so presses count.
+fn armed_tracker() -> PressTracker {
+    let mut t = PressTracker::new();
+    assert_eq!(t.update(None, 0), None);
+    t
+}
+
+const K10: (u16, u16) = (300, 300);
+
+#[test]
+fn press_held_since_boot_is_swallowed_then_taps_work() {
+    let mut t = PressTracker::new();
+    assert_eq!(t.update(Some(K10), 0), None);
+    assert_eq!(t.update(Some(K10), 100), None);
+    assert_eq!(t.update(None, 200), None);
+    assert_eq!(t.update(Some(K10), 300), None);
+    assert_eq!(t.update(None, 340), Some(Gesture::Tap(10)));
+}
+
+#[test]
+fn long_hold_since_boot_never_long_presses() {
+    let mut t = PressTracker::new();
+    assert_eq!(t.update(Some(K10), 0), None);
+    assert_eq!(t.update(Some(K10), LONG_PRESS_MS + 500), None);
+    assert_eq!(t.update(None, LONG_PRESS_MS + 520), None);
+    // After the release the tracker is armed: a long press works again.
+    assert_eq!(t.update(Some(K10), 5000), None);
+    assert_eq!(
+        t.update(Some(K10), 5000 + LONG_PRESS_MS),
+        Some(Gesture::LongPress)
+    );
+}
+
+#[test]
+fn release_of_boot_press_without_long_sample_is_swallowed() {
+    let mut t = PressTracker::new();
+    t.update(Some(K10), 0);
+    assert_eq!(t.update(None, LONG_PRESS_MS + 500), None);
+}
+
+#[test]
+fn untouched_first_sample_arms_the_tracker() {
+    let mut t = PressTracker::new();
+    assert_eq!(t.update(None, 0), None);
+    assert_eq!(t.update(Some(K10), 20), None);
+    assert_eq!(t.update(None, 40), Some(Gesture::Tap(10)));
+}
+
+#[test]
+fn armed_reports_the_boot_press_until_its_release() {
+    let mut t = PressTracker::new();
+    assert!(!t.armed());
+    t.update(Some(K10), 0);
+    assert!(!t.armed());
+    t.update(None, 20);
+    assert!(t.armed());
+}
+
 #[test]
 fn tap_fires_once_on_release() {
-    let mut t = PressTracker::new();
+    let mut t = armed_tracker();
     assert_eq!(t.update(Some(K0), 0), None);
     assert_eq!(t.update(Some(K0), 20), None);
     assert_eq!(t.update(None, 40), Some(Gesture::Tap(0)));
@@ -19,7 +77,7 @@ fn tap_fires_once_on_release() {
 
 #[test]
 fn held_finger_no_repeat() {
-    let mut t = PressTracker::new();
+    let mut t = armed_tracker();
     for now in (0..1000).step_by(20) {
         assert_eq!(t.update(Some(K1), now), None);
     }
@@ -27,7 +85,7 @@ fn held_finger_no_repeat() {
 
 #[test]
 fn slide_to_other_key_cancels() {
-    let mut t = PressTracker::new();
+    let mut t = armed_tracker();
     t.update(Some(K0), 0);
     t.update(Some(K1), 20);
     assert_eq!(t.update(None, 40), None);
@@ -35,7 +93,7 @@ fn slide_to_other_key_cancels() {
 
 #[test]
 fn gap_release_cancels() {
-    let mut t = PressTracker::new();
+    let mut t = armed_tracker();
     t.update(Some(K0), 0);
     t.update(Some(GAP), 20);
     assert_eq!(t.update(None, 40), None);
@@ -43,7 +101,7 @@ fn gap_release_cancels() {
 
 #[test]
 fn press_started_in_gap_never_taps() {
-    let mut t = PressTracker::new();
+    let mut t = armed_tracker();
     t.update(Some(GAP), 0);
     t.update(Some(K0), 20);
     assert_eq!(t.update(None, 40), None);
@@ -51,7 +109,7 @@ fn press_started_in_gap_never_taps() {
 
 #[test]
 fn long_press_fires_once_at_3000() {
-    let mut t = PressTracker::new();
+    let mut t = armed_tracker();
     assert_eq!(t.update(Some(K0), 100), None);
     assert_eq!(t.update(Some(K0), 100 + LONG_PRESS_MS - 1), None);
     assert_eq!(
@@ -64,14 +122,14 @@ fn long_press_fires_once_at_3000() {
 
 #[test]
 fn long_press_fires_in_a_gap() {
-    let mut t = PressTracker::new();
+    let mut t = armed_tracker();
     t.update(Some(GAP), 0);
     assert_eq!(t.update(Some(GAP), LONG_PRESS_MS), Some(Gesture::LongPress));
 }
 
 #[test]
 fn long_press_suppresses_tap() {
-    let mut t = PressTracker::new();
+    let mut t = armed_tracker();
     t.update(Some(K0), 0);
     assert_eq!(t.update(Some(K0), LONG_PRESS_MS), Some(Gesture::LongPress));
     assert_eq!(t.update(None, LONG_PRESS_MS + 20), None);
@@ -79,7 +137,7 @@ fn long_press_suppresses_tap() {
 
 #[test]
 fn release_after_long_hold_without_sample_is_long_press_not_tap() {
-    let mut t = PressTracker::new();
+    let mut t = armed_tracker();
     t.update(Some(K0), 0);
     assert_eq!(
         t.update(None, LONG_PRESS_MS + 500),
@@ -89,7 +147,7 @@ fn release_after_long_hold_without_sample_is_long_press_not_tap() {
 
 #[test]
 fn new_press_after_long_press_taps() {
-    let mut t = PressTracker::new();
+    let mut t = armed_tracker();
     t.update(Some(K0), 0);
     t.update(Some(K0), LONG_PRESS_MS);
     t.update(None, LONG_PRESS_MS + 20);

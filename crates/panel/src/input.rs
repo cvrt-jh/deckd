@@ -33,18 +33,32 @@ struct Press {
     /// Key under the most recent touch point.
     last_key: Option<u8>,
     long_fired: bool,
+    /// Began before the tracker was armed: never produces a gesture.
+    swallowed: bool,
 }
 
 /// Turns polled touch samples into [`Gesture`]s.
+///
+/// A new tracker is not armed: a finger already down at its first sample
+/// (a press that outlived a reboot) is swallowed until its release, so it
+/// never yields a tap or long press.
 #[derive(Default)]
 pub struct PressTracker {
     press: Option<Press>,
+    armed: bool,
 }
 
 impl PressTracker {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether the tracker has seen its first release (or an untouched first
+    /// sample) and so reports gestures.
+    #[must_use]
+    pub fn armed(&self) -> bool {
+        self.armed
     }
 
     /// Feed one poll: `Some((x, y))` while a finger is down, `None` otherwise.
@@ -55,14 +69,19 @@ impl PressTracker {
     /// (also on release if no sample crossed it), and suppresses the tap.
     pub fn update(&mut self, touch: Option<(u16, u16)>, now_ms: u64) -> Option<Gesture> {
         match (touch, self.press.take()) {
-            (None, None) => None,
+            (None, None) => {
+                self.armed = true;
+                None
+            }
             (Some((x, y)), None) => {
                 let key = Layout::Grid4x4.key_at(x, y, SCREEN);
                 self.press = Some(Press {
                     start_ms: now_ms,
                     start_key: key,
                     last_key: key,
-                    long_fired: false,
+                    // Swallowed press: neither long press nor tap may fire.
+                    long_fired: !self.armed,
+                    swallowed: !self.armed,
                 });
                 None
             }
@@ -74,7 +93,8 @@ impl PressTracker {
                 fire.then_some(Gesture::LongPress)
             }
             (None, Some(press)) => {
-                if press.long_fired {
+                self.armed = true;
+                if press.long_fired || press.swallowed {
                     None
                 } else if held(&press, now_ms) >= LONG_PRESS_MS {
                     Some(Gesture::LongPress)

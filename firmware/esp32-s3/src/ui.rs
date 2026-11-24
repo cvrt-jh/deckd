@@ -279,6 +279,11 @@ impl Ui {
             if self.press.woke {
                 log::info!("ui: wake, this press is ignored");
             }
+            // The tracker is unarmed only until its first release, so this
+            // logs at most once per boot.
+            if !self.tracker.armed() {
+                log::info!("touch: press held since boot ignored");
+            }
         }
         self.press.down = sample.is_some();
         match self.tracker.update(sample, now) {
