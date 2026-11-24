@@ -4,6 +4,7 @@
 //! (rendered at once) -> Wi-Fi -> config from HA -> `check_panel_config` ->
 //! on success cache and render it, on failure keep the cached one and show
 //! a red banner `config: <first error>` over the top key row for 10 s.
+//! Without settings the `settings: ...` banner stays up for good.
 //! Taps are logged; actions follow in a later step.
 
 mod board;
@@ -123,7 +124,11 @@ fn run() -> Result<()> {
     }
     draw_keys(&mut display, panel.config.as_ref(), 0..LAYOUT.key_count())?;
     if let Err(msg) = &settings {
-        panel.show_banner(&mut display, msg);
+        // No settings, no Wi-Fi and no config: the banner is the only thing
+        // the panel can show, so it stays up (no `banner_until`).
+        if let Err(err) = draw_banner(&mut display, msg) {
+            log::error!("display: banner: {err:#}");
+        }
     }
 
     let mut touch = match Touch::new(bus, SCREEN) {
