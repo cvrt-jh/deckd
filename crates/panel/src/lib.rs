@@ -5,6 +5,7 @@
 pub mod banner;
 pub mod config;
 pub mod fetch;
+pub mod frame;
 pub mod ha;
 pub mod hw;
 pub mod input;

@@ -12,13 +12,33 @@
 //!
 //! Bring-up order (as `bsp_display_new` + `esp_lcd_new_panel_st7701`):
 //! expander reset pulse, ST7701S init over bit-banged 3-wire SPI, then the
-//! RGB panel with its framebuffer in PSRAM.
+//! RGB panel with two framebuffers in PSRAM.
+//!
+//! Double buffering (ESP-IDF 5.5.3 `components/esp_lcd/rgb/
+//! esp_lcd_panel_rgb.c`): the driver scans one framebuffer (the front)
+//! out through its bounce buffers while [`Display::draw_key`] writes RGB565
+//! straight into the other (the back), so nothing drawn is visible yet.
+//! [`Display::present`] hands the back buffer to `esp_lcd_panel_draw_bitmap`;
+//! a pointer into one of the driver's own framebuffers only switches
+//! `cur_fb_index`, no copy (`rgb_panel_draw_bitmap`). In bounce buffer mode
+//! the scan-out picks the new index up only when it wraps to the next frame
+//! (`lcd_rgb_panel_fill_bounce_buffer`: `bb_fb_index = cur_fb_index` at
+//! `bounce_pos_px` wrap, then `on_frame_buf_complete`), so a whole batch
+//! (a page of 16 keys, a banner, one key) appears in one frame, untorn.
+//! The old front then still holds the previous picture: before the next
+//! draw, [`Display`] waits until `on_frame_buf_complete` has fired once
+//! after the swap (the scan-out has left that buffer) and copies the
+//! windows of the last batch into it, so both buffers match again. That
+//! wait normally costs nothing: the UI loop sleeps 20 ms between batches
+//! and a frame takes about 16.6 ms.
 
 use core::ptr;
+use core::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
-use anyhow::{bail, ensure, Context as _, Result};
+use anyhow::{ensure, Context as _, Result};
 use deckd_core::layout::{Rect, Size};
-use deckd_panel_logic::hw::rgb565;
+use deckd_panel_logic::frame::{copy_rect, frame_pixels, write_rgba, Damage};
 use esp_idf_svc::hal::delay::{Ets, FreeRtos};
 use esp_idf_svc::hal::gpio::{Output, OutputPin, PinDriver};
 use esp_idf_svc::sys;
@@ -70,6 +90,34 @@ const FB_BITS_PER_PIXEL: usize = 16;
 const BOUNCE_BUFFER_LINES: usize = 20;
 /// PSRAM DMA alignment. Source: BSP `rgb_config.psram_trans_align = 64`.
 const PSRAM_TRANS_ALIGN: usize = 64;
+/// Framebuffers: one scanned out, one drawn into. `num_fbs` in
+/// `esp_lcd_rgb_panel_config_t` (the driver allows up to 3).
+const NUM_FBS: usize = 2;
+/// Longest wait for the scan-out to finish a frame after a swap. One frame
+/// is (480 + 40) * (480 + 30) PCLKs at 16 MHz, about 16.6 ms.
+const FLIP_TIMEOUT: Duration = Duration::from_millis(100);
+/// Back buffer syncs of at least this many pixels (a quarter screen: a
+/// banner or four keys) are logged with their timing.
+const LOG_SYNC_PIXELS: usize = 480 * 480 / 4;
+
+/// Frames the driver has finished reading out of a framebuffer, bumped by
+/// [`on_frame_buf_complete`]. Only one panel exists.
+static FRAMES_DONE: AtomicU32 = AtomicU32::new(0);
+
+/// `on_frame_buf_complete` callback, run in the GDMA EOF ISR right after
+/// the bounce buffer copy of a frame's last chunk, when the driver has
+/// just taken `cur_fb_index` for the next frame. Neither
+/// `CONFIG_LCD_RGB_ISR_IRAM_SAFE` nor `CONFIG_GDMA_ISR_IRAM_SAFE` is set,
+/// so the ISR is not flagged IRAM and this function may live in flash.
+extern "C" fn on_frame_buf_complete(
+    _panel: sys::esp_lcd_panel_handle_t,
+    _edata: *const sys::esp_lcd_rgb_panel_event_data_t,
+    _user_ctx: *mut core::ffi::c_void,
+) -> bool {
+    FRAMES_DONE.fetch_add(1, Ordering::Release);
+    // No task was woken.
+    false
+}
 
 /// ST7701S Command2 bank select (`ST7701_CMD_CND2BKxSEL`) with Command2
 /// off, sent first by `panel_st7701_send_init_cmds`.
@@ -246,12 +294,23 @@ impl<'d> St7701Spi<'d> {
     }
 }
 
-/// The panel: RGB framebuffer in PSRAM plus the backlight on the expander.
+/// The panel: two RGB framebuffers in PSRAM plus the backlight on the
+/// expander. Draws go to the back buffer and appear with
+/// [`Display::present`] (module docs).
 pub struct Display {
     panel: sys::esp_lcd_panel_handle_t,
     expander: Expander,
-    /// Scratch RGB565 buffer for one key, reused between draws.
-    scratch: Vec<u16>,
+    /// The driver's framebuffers (`esp_lcd_rgb_panel_get_frame_buffer`),
+    /// `frame_pixels(SCREEN)` RGB565 pixels each, alive as long as `panel`
+    /// (which is never deleted).
+    fbs: [*mut u16; NUM_FBS],
+    /// Index of the buffer the driver scans out (its `cur_fb_index`).
+    front: usize,
+    /// Windows drawn into the back buffer since the last present.
+    staged: Damage,
+    /// The last presented batch, still to copy into the new back buffer,
+    /// with the [`FRAMES_DONE`] count read right after its swap.
+    pending: Option<(Damage, u32)>,
 }
 
 impl Display {
@@ -290,75 +349,178 @@ impl Display {
         );
 
         let panel = new_rgb_panel()?;
+        let mut fb0: *mut core::ffi::c_void = ptr::null_mut();
+        let mut fb1: *mut core::ffi::c_void = ptr::null_mut();
+        // SAFETY: `panel` is a live handle created with `num_fbs = 2`, so
+        // the driver writes exactly two pointers into the two valid out
+        // pointers (`esp_lcd_rgb_panel_get_frame_buffer`, fb_num 2).
+        sys::esp!(unsafe {
+            sys::esp_lcd_rgb_panel_get_frame_buffer(panel, 2, &raw mut fb0, &raw mut fb1)
+        })
+        .context("rgb panel: get frame buffers")?;
+        ensure!(
+            !fb0.is_null() && !fb1.is_null() && fb0 != fb1,
+            "rgb panel: frame buffers {fb0:p}, {fb1:p} unusable"
+        );
+        let callbacks = sys::esp_lcd_rgb_panel_event_callbacks_t {
+            __bindgen_anon_1: sys::esp_lcd_rgb_panel_event_callbacks_t__bindgen_ty_1 {
+                on_frame_buf_complete: Some(on_frame_buf_complete),
+            },
+            ..Default::default()
+        };
+        // SAFETY: `panel` is live; the driver copies the callback pointers
+        // out of `callbacks` before returning; the callback ignores its
+        // (null) user context.
+        sys::esp!(unsafe {
+            sys::esp_lcd_rgb_panel_register_event_callbacks(
+                panel,
+                &raw const callbacks,
+                ptr::null_mut(),
+            )
+        })
+        .context("rgb panel: register frame callback")?;
         let mut display = Self {
             panel,
             expander,
-            scratch: Vec::new(),
+            fbs: [fb0.cast(), fb1.cast()],
+            // `lcd_rgb_panel_alloc_frame_buffers` starts at index 0.
+            front: 0,
+            staged: Damage::new(),
+            pending: None,
         };
         // SAFETY: `panel` is a live handle from `esp_lcd_new_rgb_panel`.
         sys::esp!(unsafe { sys::esp_lcd_panel_reset(display.panel) })
             .context("rgb panel: reset")?;
         // SAFETY: as above.
         sys::esp!(unsafe { sys::esp_lcd_panel_init(display.panel) }).context("rgb panel: init")?;
-        display.clear(0x0000)?;
+        // Both framebuffers start black and equal: the driver allocates
+        // them with `heap_caps_aligned_calloc`.
         display.set_brightness(100);
         log::info!(
-            "display: RGB panel up, {}x{} RGB565, framebuffer in PSRAM",
+            "display: RGB panel up, {}x{} RGB565, {NUM_FBS} framebuffers of {} bytes in PSRAM \
+             ({fb0:p}, {fb1:p}), drawn off-screen",
             SCREEN.w,
-            SCREEN.h
+            SCREEN.h,
+            frame_pixels(SCREEN) * 2
         );
         // The last init command (0x29, display on) already turned the panel
         // on, so no separate disp_on_off call is needed.
         Ok(display)
     }
 
-    /// Draw one key: `rgba` holds `rect.w * rect.h` RGBA8888 pixels
-    /// (tiny-skia premultiplied; keys are opaque), row-major.
+    /// Draw one key (or the banner) into the back buffer: `rgba` holds
+    /// `rect.w * rect.h` RGBA8888 pixels (tiny-skia premultiplied; keys are
+    /// opaque), row-major. Nothing shows until [`Display::present`].
     ///
     /// # Errors
-    /// Fails if `rgba` has the wrong length, the rect leaves the screen or
-    /// the driver rejects the copy.
+    /// Fails if `rgba` has the wrong length or the rect leaves the screen
+    /// (nothing is drawn then).
     pub fn draw_key(&mut self, rect: Rect, rgba: &[u8]) -> Result<()> {
-        let pixels = usize::from(rect.w) * usize::from(rect.h);
-        ensure!(
-            rgba.len() == pixels * 4,
-            "display: key {}x{} needs {} RGBA bytes, got {}",
-            rect.w,
-            rect.h,
-            pixels * 4,
-            rgba.len()
-        );
-        let x_end = rect
-            .x
-            .checked_add(rect.w)
-            .context("display: rect x overflow")?;
-        let y_end = rect
-            .y
-            .checked_add(rect.h)
-            .context("display: rect y overflow")?;
-        ensure!(
-            x_end <= SCREEN.w && y_end <= SCREEN.h,
-            "display: rect {rect:?} leaves the {}x{} screen",
-            SCREEN.w,
-            SCREEN.h
-        );
-        self.scratch.clear();
-        self.scratch
-            .extend(rgba.chunks_exact(4).map(|px| rgb565(px[0], px[1], px[2])));
-        self.blit(rect.x, rect.y, x_end, y_end)
+        self.settle()?;
+        let (_, back) = self.frames();
+        write_rgba(back, SCREEN, rect, rgba).context("display: draw")?;
+        self.staged.push(rect);
+        Ok(())
     }
 
-    /// Fill the whole screen with one RGB565 color, line by line.
+    /// Show everything drawn since the last call at once: the back buffer
+    /// becomes the front at the next frame start. Without staged draws it
+    /// does nothing.
     ///
     /// # Errors
-    /// Fails if the driver rejects a copy.
-    pub fn clear(&mut self, color: u16) -> Result<()> {
-        self.scratch.clear();
-        self.scratch.resize(usize::from(SCREEN.w), color);
-        for y in 0..SCREEN.h {
-            self.blit(0, y, SCREEN.w, y + 1)?;
+    /// Fails if the driver rejects the swap (the draws stay staged then).
+    pub fn present(&mut self) -> Result<()> {
+        if self.staged.is_empty() {
+            return Ok(());
+        }
+        // A no-op after `draw_key`, which settled already.
+        self.settle()?;
+        let back = 1 - self.front;
+        // SAFETY: `panel` is live and `fbs[back]` is the start of one of
+        // its own framebuffers, so `rgb_panel_draw_bitmap` copies nothing:
+        // it only sets `cur_fb_index` to that buffer (the full-screen window
+        // is clipped and otherwise unused in bounce buffer mode).
+        sys::esp!(unsafe {
+            sys::esp_lcd_panel_draw_bitmap(
+                self.panel,
+                0,
+                0,
+                i32::from(SCREEN.w),
+                i32::from(SCREEN.h),
+                self.fbs[back].cast_const().cast(),
+            )
+        })
+        .context("display: swap framebuffers")?;
+        // Read after the swap: the scan-out ISR runs on this core (the panel
+        // and its GDMA channel were created by the main task, pinned to
+        // CPU0, which also runs the UI), so any frame counted after this
+        // read started on the new buffer.
+        let mark = FRAMES_DONE.load(Ordering::Acquire);
+        self.front = back;
+        self.pending = Some((self.staged.take(), mark));
+        Ok(())
+    }
+
+    /// Bring the back buffer level with the front after a present: wait
+    /// until the scan-out has finished a frame after the swap (it no longer
+    /// reads the old buffer), then copy the last batch's windows into it.
+    fn settle(&mut self) -> Result<()> {
+        let Some((damage, mark)) = self.pending.take() else {
+            return Ok(());
+        };
+        let start = Instant::now();
+        let mut flipped = true;
+        while FRAMES_DONE.load(Ordering::Acquire) == mark {
+            if start.elapsed() >= FLIP_TIMEOUT {
+                flipped = false;
+                break;
+            }
+            FreeRtos::delay_ms(1);
+        }
+        let waited = start.elapsed();
+        if !flipped {
+            log::warn!(
+                "display: no frame finished within {} ms after the swap; syncing the back \
+                 buffer anyway (the next draw may tear)",
+                FLIP_TIMEOUT.as_millis()
+            );
+        }
+        let copy_start = Instant::now();
+        let (front, back) = self.frames();
+        for &rect in damage.rects() {
+            copy_rect(front, back, SCREEN, rect).context("display: sync back buffer")?;
+        }
+        if damage.pixels() >= LOG_SYNC_PIXELS {
+            log::info!(
+                "display: back buffer synced, {} px copied in {} ms after a {} ms flip wait",
+                damage.pixels(),
+                copy_start.elapsed().as_millis(),
+                waited.as_millis()
+            );
         }
         Ok(())
+    }
+
+    /// The front buffer (scanned out, read only) and the back buffer.
+    /// Callers write the back buffer only after [`Display::settle`].
+    fn frames(&mut self) -> (&[u16], &mut [u16]) {
+        let len = frame_pixels(SCREEN);
+        let back = 1 - self.front;
+        // SAFETY: both pointers come from `esp_lcd_rgb_panel_get_frame_buffer`
+        // for this panel: two distinct allocations of `fb_size` =
+        // `len * 2` bytes (`heap_caps_aligned_calloc`, 64-byte aligned, so
+        // u16-aligned and initialised), never freed while the panel lives
+        // (it is never deleted). Only this `Display` writes them, and
+        // `&mut self` rules out another Rust reference. The driver's ISR
+        // only reads them: the front all the time, the back only until
+        // `settle` has seen the frame after a swap, which every writer
+        // waits for first.
+        unsafe {
+            (
+                core::slice::from_raw_parts(self.fbs[self.front].cast_const(), len),
+                core::slice::from_raw_parts_mut(self.fbs[back], len),
+            )
+        }
     }
 
     /// Backlight brightness in percent (0-100); a larger value or an I2C
@@ -367,31 +529,6 @@ impl Display {
         if let Err(err) = self.expander.set_backlight(pct) {
             log::warn!("display: set brightness {pct}%: {err:#}");
         }
-    }
-
-    /// Copy `self.scratch` into the framebuffer window `[x0, x1) x [y0, y1)`.
-    fn blit(&mut self, x0: u16, y0: u16, x1: u16, y1: u16) -> Result<()> {
-        let expected = usize::from(x1 - x0) * usize::from(y1 - y0);
-        if self.scratch.len() != expected {
-            bail!(
-                "display: blit buffer has {} pixels, window needs {expected}",
-                self.scratch.len()
-            );
-        }
-        // SAFETY: `panel` is live; the buffer holds exactly the window's
-        // pixels and outlives the call (the RGB driver copies synchronously
-        // into its framebuffer).
-        sys::esp!(unsafe {
-            sys::esp_lcd_panel_draw_bitmap(
-                self.panel,
-                i32::from(x0),
-                i32::from(y0),
-                i32::from(x1),
-                i32::from(y1),
-                self.scratch.as_ptr().cast(),
-            )
-        })
-        .context("display: draw_bitmap")
     }
 }
 
@@ -413,7 +550,7 @@ fn new_rgb_panel() -> Result<sys::esp_lcd_panel_handle_t> {
     config.timings.flags.set_pclk_active_neg(0);
     config.data_width = RGB_DATA_WIDTH;
     config.bits_per_pixel = FB_BITS_PER_PIXEL;
-    config.num_fbs = 1;
+    config.num_fbs = NUM_FBS;
     config.bounce_buffer_size_px = usize::from(SCREEN.w) * BOUNCE_BUFFER_LINES;
     config.__bindgen_anon_1.psram_trans_align = PSRAM_TRANS_ALIGN;
     config.hsync_gpio_num = LCD_HSYNC_GPIO;
@@ -431,6 +568,6 @@ fn new_rgb_panel() -> Result<sys::esp_lcd_panel_handle_t> {
     // SAFETY: `config` is fully initialised and `panel` is a valid out
     // pointer.
     sys::esp!(unsafe { sys::esp_lcd_new_rgb_panel(&raw const config, &raw mut panel) })
-        .context("rgb panel: create (framebuffer needs PSRAM)")?;
+        .context("rgb panel: create (two framebuffers need 900 KiB of PSRAM)")?;
     Ok(panel)
 }

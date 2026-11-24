@@ -7,6 +7,8 @@
 //! only when what they show changed: their page, the config, the visible
 //! states of the entities they use, and for key 3 the status dot (8 px,
 //! top-right corner of key 3: green while HA is connected, red otherwise).
+//! Each batch of redrawn keys (and each banner) is drawn into the display's
+//! back buffer and shown in one frame ([`Display::present`]).
 
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -64,6 +66,8 @@ const DOT_DIAMETER: f32 = 8.0;
 const DOT_MARGIN: f32 = 4.0;
 const DOT_GREEN: (u8, u8, u8) = (0x2E, 0xB8, 0x4A);
 const DOT_RED: (u8, u8, u8) = (0xE5, 0x39, 0x35);
+/// A redraw of at least this many keys (a row) logs its timing.
+const LOG_PAGE_KEYS: usize = 4;
 
 /// Messages to the UI thread.
 pub enum UiEvent {
@@ -506,9 +510,12 @@ impl Ui {
         self.dirty = true;
     }
 
-    /// Redraw every key whose view changed; keys under the banner wait.
+    /// Redraw every key whose view changed, off-screen, then show them all
+    /// in one frame; keys under the banner wait.
     fn sync_keys(&mut self) {
         self.dirty = false;
+        let start = Instant::now();
+        let mut drawn = 0usize;
         for key in 0..LAYOUT.key_count() {
             if self.banner != Banner::Hidden && TOP_ROW.contains(&key) {
                 continue;
@@ -523,10 +530,29 @@ impl Ui {
             if let Err(err) = self.draw_key(key, view.dot) {
                 log::error!("display: key {key}: {err:#}");
             }
+            drawn += 1;
             // Also after an error: a broken key is not retried every 20 ms.
             if let Some(slot) = self.drawn.get_mut(usize::from(key)) {
                 *slot = Some(view);
             }
+        }
+        if drawn == 0 {
+            return;
+        }
+        let rendered = start.elapsed();
+        if let Err(err) = self.display.present() {
+            log::error!("display: present: {err:#}");
+        }
+        if drawn >= LOG_PAGE_KEYS {
+            // Before off-screen drawing the keys appeared one by one over
+            // the whole render time; now all at the next frame start.
+            log::info!(
+                "ui: page '{}': {drawn} keys rendered off-screen in {} ms, shown at once \
+                 (present {} ms)",
+                self.pages.current(),
+                rendered.as_millis(),
+                start.elapsed().saturating_sub(rendered).as_millis()
+            );
         }
     }
 
@@ -617,5 +643,6 @@ fn draw_banner(display: &mut Display, spec: &BannerSpec) -> Result<()> {
         BANNER_FONT,
     )
     .context("banner: render text")?;
-    display.draw_key(rect, pixmap.data())
+    display.draw_key(rect, pixmap.data())?;
+    display.present()
 }
