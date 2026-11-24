@@ -3,6 +3,7 @@
 //! here runs and is tested on the host.
 
 pub mod config;
+pub mod fetch;
 pub mod ha;
 pub mod hw;
 pub mod input;

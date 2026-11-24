@@ -43,6 +43,10 @@ pub enum PanelError {
     /// The HA URL from NVS is not a plain `http`/`https` origin.
     #[error("HA URL is not an http(s) URL with a host and without userinfo")]
     HaUrl,
+    /// The panel name from NVS is not lowercase letters, digits and dashes
+    /// (at most 31, starting with a letter or digit).
+    #[error("panel name is not lowercase letters, digits and dashes (max 31)")]
+    PanelName,
     /// TOML syntax, schema or deckd validation error.
     #[error("{0}")]
     Parse(String),
@@ -175,7 +179,7 @@ impl HaOrigin {
 
     /// `scheme://host:port`, the text `${HA_URL}` expands to. Built from the
     /// parsed parts, so it never carries a path, query or quote.
-    fn prefix(&self) -> String {
+    pub(crate) fn prefix(&self) -> String {
         format!("{}://{}:{}", self.scheme, self.host, self.port)
     }
 

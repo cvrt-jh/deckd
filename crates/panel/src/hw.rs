@@ -74,6 +74,50 @@ pub fn format_mac(mac: [u8; 6]) -> String {
         .join(":")
 }
 
+/// Wrap `text` into at most `max_lines` lines of at most `max_chars`
+/// characters for the error banner: breaks at spaces, splits a longer word,
+/// and ends a cut-off last line with `...`. `max_chars` below 4 is treated
+/// as 4 (room for one character and the ellipsis).
+#[must_use]
+pub fn wrap_text(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    let max_chars = max_chars.max(4);
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let mut word: Vec<char> = word.chars().collect();
+        loop {
+            let used = line.chars().count();
+            let sep = usize::from(used > 0);
+            if used + sep + word.len() <= max_chars {
+                if sep == 1 {
+                    line.push(' ');
+                }
+                line.extend(word.iter());
+                break;
+            }
+            if used > 0 {
+                lines.push(std::mem::take(&mut line));
+                continue;
+            }
+            // A word longer than a whole line: split it.
+            let rest = word.split_off(max_chars);
+            lines.push(word.iter().collect());
+            word = rest;
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            let keep: String = last.chars().take(max_chars - 3).collect();
+            *last = format!("{keep}...");
+        }
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,5 +167,38 @@ mod tests {
             format_mac([0x44, 0xbd, 0x8d, 0xf7, 0x22, 0xbc]),
             "44:bd:8d:f7:22:bc"
         );
+    }
+
+    #[test]
+    fn wrap_text_breaks_at_spaces() {
+        assert_eq!(
+            wrap_text("config: HTTP 404 not found here", 12, 4),
+            vec!["config: HTTP", "404 not", "found here"]
+        );
+    }
+
+    #[test]
+    fn wrap_text_splits_long_words() {
+        assert_eq!(
+            wrap_text("abcdefghij xy", 4, 5),
+            vec!["abcd", "efgh", "ij", "xy"]
+        );
+    }
+
+    #[test]
+    fn wrap_text_marks_cut_off_text() {
+        let lines = wrap_text("one two three four five six", 9, 2);
+        assert_eq!(lines, vec!["one two", "three..."]);
+        assert!(lines.iter().all(|l| l.chars().count() <= 9));
+    }
+
+    #[test]
+    fn wrap_text_counts_characters_not_bytes() {
+        assert_eq!(wrap_text("äöü äöü", 3, 4), vec!["äöü", "äöü"]);
+    }
+
+    #[test]
+    fn wrap_text_empty() {
+        assert_eq!(wrap_text("   ", 10, 3), Vec::<String>::new());
     }
 }

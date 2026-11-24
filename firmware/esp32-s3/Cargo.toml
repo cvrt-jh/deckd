@@ -33,7 +33,11 @@ deckd-core = { path = "../../crates/core", default-features = false, features = 
     "font-jb-extrabold",
 ] }
 deckd-panel-logic = { path = "../../crates/panel" }
-toml = "0.8"
+# Compile-time check that Settings cannot be printed or cloned (A5); the
+# firmware has no test harness, so it is a regular dependency.
+static_assertions = "1"
+# Same version and features as deckd-core's, for the error banner pixmap.
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 
 [build-dependencies]
 embuild = "0.33"
