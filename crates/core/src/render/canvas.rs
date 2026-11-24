@@ -8,10 +8,19 @@ use tiny_skia::{Color, Paint, Pixmap, Rect, Transform};
 pub fn create_canvas(bg_hex: &str, key_px: u32) -> Result<Pixmap, CoreError> {
     let mut pixmap = Pixmap::new(key_px, key_px)
         .ok_or_else(|| CoreError::Render("failed to create pixmap".into()))?;
-
-    let color = parse_hex_color(bg_hex)?;
-    pixmap.fill(color);
+    fill_canvas(&mut pixmap, bg_hex)?;
     Ok(pixmap)
+}
+
+/// Fill an existing pixmap with a solid color (the allocation-free form of
+/// [`create_canvas`]).
+///
+/// # Errors
+/// Returns `CoreError::Render` if the hex color is invalid; the pixmap is
+/// left unchanged then.
+pub fn fill_canvas(pixmap: &mut Pixmap, bg_hex: &str) -> Result<(), CoreError> {
+    pixmap.fill(parse_hex_color(bg_hex)?);
+    Ok(())
 }
 
 /// Draw an inset outline of `width` pixels around the whole pixmap.

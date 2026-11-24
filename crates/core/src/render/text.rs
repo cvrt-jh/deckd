@@ -131,13 +131,13 @@ struct Dims {
 }
 
 impl Dims {
-    fn of(pixmap: &Pixmap) -> Result<Self, CoreError> {
-        let too_big = |_| CoreError::Render("pixmap does not fit i32".into());
+    fn new(width: u32, height: u32) -> Result<Self, CoreError> {
+        let too_big = |_| CoreError::Render("canvas does not fit i32".into());
         Ok(Self {
-            width_px: to_f32(pixmap.width(), "pixmap width")?,
-            height_px: to_f32(pixmap.height(), "pixmap height")?,
-            width: i32::try_from(pixmap.width()).map_err(too_big)?,
-            height: i32::try_from(pixmap.height()).map_err(too_big)?,
+            width_px: to_f32(width, "canvas width")?,
+            height_px: to_f32(height, "canvas height")?,
+            width: i32::try_from(width).map_err(too_big)?,
+            height: i32::try_from(height).map_err(too_big)?,
         })
     }
 }
@@ -176,13 +176,6 @@ impl Rgb {
     }
 }
 
-/// Canvas write target for glyph rasterization.
-struct Canvas<'a> {
-    data: &'a mut [u8],
-    width: i32,
-    height: i32,
-}
-
 /// Alpha-blend a glyph pixel onto the canvas data buffer.
 fn blend_pixel(data: &mut [u8], idx: usize, color: &Rgb, alpha: u8) {
     let inv = 255 - alpha;
@@ -208,15 +201,16 @@ fn pixel_offset(x: i32, y: i32, width: i32, height: i32) -> Option<usize> {
     index.checked_mul(4)
 }
 
-/// Rasterize a line of glyphs onto the canvas at a given baseline.
+/// Rasterize a line of glyphs at a given baseline, handing every covered
+/// pixel inside `dims` to `plot` as `(x, y, alpha)`.
 fn rasterize_glyphs(
-    canvas: &mut Canvas<'_>,
+    dims: &Dims,
     text: &str,
     font: &ab_glyph::PxScaleFont<&FontRef<'_>>,
     scale: PxScale,
     x_start: f32,
     y_baseline: f32,
-    color: &Rgb,
+    plot: &mut dyn FnMut(i32, i32, u8),
 ) {
     let mut cursor_x = x_start;
     let mut prev_glyph_id = None;
@@ -235,14 +229,14 @@ fn rasterize_glyphs(
             // Glyph origin on the canvas; a glyph whose bounds do not fit i32
             // lies far outside any key and is skipped.
             let origin = bounds.min.x.to_i32().zip(bounds.min.y.to_i32());
-            let cw = canvas.width;
-            let ch = canvas.height;
             if let Some((ox, oy)) = origin {
                 outlined.draw(|px, py, coverage| {
                     let x = i32::try_from(px).ok().and_then(|px| px.checked_add(ox));
                     let y = i32::try_from(py).ok().and_then(|py| py.checked_add(oy));
-                    if let Some(idx) = x.zip(y).and_then(|(x, y)| pixel_offset(x, y, cw, ch)) {
-                        blend_pixel(canvas.data, idx, color, coverage_alpha(coverage));
+                    if let Some((x, y)) = x.zip(y) {
+                        if (0..dims.width).contains(&x) && (0..dims.height).contains(&y) {
+                            plot(x, y, coverage_alpha(coverage));
+                        }
                     }
                 });
             }
@@ -268,38 +262,60 @@ pub fn render_text(
     font_size: f32,
     font_name: &str,
 ) -> Result<(), CoreError> {
+    let color = Rgb::from_hex(color_hex)?;
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let dims = Dims::new(width, height)?;
+    let data = pixmap.data_mut();
+    render_text_coverage(width, height, text, font_size, font_name, |x, y, alpha| {
+        if let Some(idx) = pixel_offset(x, y, dims.width, dims.height) {
+            blend_pixel(data, idx, &color, alpha);
+        }
+    })
+}
+
+/// Lay text out centered on a `width` x `height` canvas exactly as
+/// [`render_text`] does, but hand every covered pixel to `plot` as
+/// `(x, y, alpha)` (inside the canvas, alpha 0-255) instead of blending
+/// into a pixmap. Lets a caller draw text into its own pixel format (the
+/// panel firmware blends straight into its RGB565 framebuffer) without an
+/// RGBA canvas.
+///
+/// # Errors
+/// Returns `CoreError::Font` if the embedded font fails to load, or
+/// `CoreError::Render` if the canvas size does not fit the layout math.
+pub fn render_text_coverage(
+    width: u32,
+    height: u32,
+    text: &str,
+    font_size: f32,
+    font_name: &str,
+    mut plot: impl FnMut(i32, i32, u8),
+) -> Result<(), CoreError> {
     let font = FontRef::try_from_slice(font_data(font_name))
         .map_err(|e| CoreError::Font(e.to_string()))?;
-    let color = Rgb::from_hex(color_hex)?;
 
     let scale = PxScale::from(font_size);
     let scaled_font = font.as_scaled(scale);
 
-    let dims = Dims::of(pixmap)?;
-    let lines: Vec<&str> = text.split('\n').collect();
+    let dims = Dims::new(width, height)?;
+    let line_count = text.split('\n').count();
     let line_height = scaled_font.height();
-    let total_height = line_height * to_f32(lines.len(), "line count")?;
+    let total_height = line_height * to_f32(line_count, "line count")?;
     let start_y = ((dims.height_px - total_height) / 2.0).max(2.0);
 
-    let mut canvas = Canvas {
-        data: pixmap.data_mut(),
-        width: dims.width,
-        height: dims.height,
-    };
-
-    for (line_idx, line) in lines.iter().enumerate() {
+    for (line_idx, line) in text.split('\n').enumerate() {
         let visual_width = measure_line_visual(&scaled_font, scale, line);
         let x_offset = ((dims.width_px - visual_width) / 2.0).max(1.0);
         let y_baseline = line_height.mul_add(to_f32(line_idx, "line index")? + 0.8, start_y);
 
         rasterize_glyphs(
-            &mut canvas,
+            &dims,
             line,
             &scaled_font,
             scale,
             x_offset,
             y_baseline,
-            &color,
+            &mut plot,
         );
     }
 
@@ -325,25 +341,25 @@ pub fn render_text_at_bottom(
     let scale = PxScale::from(font_size);
     let scaled_font = font.as_scaled(scale);
 
-    let dims = Dims::of(pixmap)?;
+    let dims = Dims::new(pixmap.width(), pixmap.height())?;
     let y_baseline = dims.height_px - BOTTOM_BASELINE_PAD;
     let visual_width = measure_line_visual(&scaled_font, scale, text);
     let x_offset = ((dims.width_px - visual_width) / 2.0).max(1.0);
 
-    let mut canvas = Canvas {
-        data: pixmap.data_mut(),
-        width: dims.width,
-        height: dims.height,
+    let data = pixmap.data_mut();
+    let mut plot = |x: i32, y: i32, alpha: u8| {
+        if let Some(idx) = pixel_offset(x, y, dims.width, dims.height) {
+            blend_pixel(data, idx, &color, alpha);
+        }
     };
-
     rasterize_glyphs(
-        &mut canvas,
+        &dims,
         text,
         &scaled_font,
         scale,
         x_offset,
         y_baseline,
-        &color,
+        &mut plot,
     );
 
     Ok(())
@@ -456,5 +472,57 @@ mod tests {
         assert_eq!(data, [10, 20, 30, 255]);
         blend_pixel(&mut data, 0, &white, 255);
         assert_eq!(data, [255, 255, 255, 255]);
+    }
+
+    /// The first embedded weight, so the test runs with any font feature.
+    fn any_font() -> &'static str {
+        FONTS[0].0
+    }
+
+    #[test]
+    fn render_text_coverage_matches_render_text() {
+        let font = any_font();
+        for (w, h, text, size) in [
+            (114_u32, 114_u32, "Licht\nKueche", 22.0_f32),
+            (480, 120, "config: reloading ...", 18.0),
+            (72, 72, "\u{f0335} 21.5", 30.0),
+        ] {
+            let mut expected = Pixmap::new(w, h).unwrap();
+            expected.fill(tiny_skia::Color::from_rgba8(0x2A, 0x2A, 0x2A, 0xFF));
+            let mut manual = expected.clone();
+            render_text(&mut expected, text, "#FFC107", size, font).unwrap();
+
+            let color = Rgb::from_hex("#FFC107").unwrap();
+            let (wi, hi) = (i32::try_from(w).unwrap(), i32::try_from(h).unwrap());
+            let data = manual.data_mut();
+            let mut plotted = 0usize;
+            render_text_coverage(w, h, text, size, font, |x, y, alpha| {
+                assert!(
+                    (0..wi).contains(&x) && (0..hi).contains(&y),
+                    "plot ({x},{y}) outside"
+                );
+                let idx = pixel_offset(x, y, wi, hi).unwrap();
+                blend_pixel(data, idx, &color, alpha);
+                plotted += 1;
+            })
+            .unwrap();
+            assert!(plotted > 0, "{text:?} plotted nothing");
+            assert!(
+                manual.data() == expected.data(),
+                "{text:?} at {w}x{h} differs"
+            );
+        }
+    }
+
+    #[test]
+    fn render_text_coverage_clips_to_the_canvas() {
+        // 60 px glyphs on a 20 px canvas: every plot must stay inside.
+        let mut count = 0usize;
+        render_text_coverage(20, 20, "WWWW", 60.0, any_font(), |x, y, _| {
+            assert!((0..20).contains(&x) && (0..20).contains(&y));
+            count += 1;
+        })
+        .unwrap();
+        assert!(count > 0);
     }
 }

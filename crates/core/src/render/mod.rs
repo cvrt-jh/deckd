@@ -16,7 +16,7 @@ use tiny_skia::Pixmap;
 use crate::error::CoreError;
 use crate::schema::{ButtonConfig, ButtonDefaults};
 use crate::view::{count_active, resolve_label, threshold_color};
-use canvas::create_canvas;
+use canvas::{create_canvas, fill_canvas};
 
 /// Gap in pixels above an icon that shares the key with a label.
 const ICON_TOP_PAD: i64 = 4;
@@ -71,6 +71,35 @@ pub fn render_button<S: BuildHasher>(
     key_px: u32,
     icon: Option<&Pixmap>,
 ) -> Result<Pixmap, CoreError> {
+    let mut pm = Pixmap::new(key_px, key_px)
+        .ok_or_else(|| CoreError::Render("failed to create pixmap".into()))?;
+    render_button_into(&mut pm, button, defaults, states, icon)?;
+    Ok(pm)
+}
+
+/// [`render_button`] into a caller-owned square pixmap, which is fully
+/// overwritten: the key size is its width. Lets a caller with little memory
+/// (the panel firmware) reuse one pixmap for every key instead of
+/// allocating one per render.
+///
+/// # Errors
+/// Returns `CoreError::Render` if the pixmap is not square or a color
+/// fails, or `CoreError::Font` if the embedded font fails to load.
+pub fn render_button_into<S: BuildHasher>(
+    pm: &mut Pixmap,
+    button: &ButtonConfig,
+    defaults: &ButtonDefaults,
+    states: &HashMap<String, String, S>,
+    icon: Option<&Pixmap>,
+) -> Result<(), CoreError> {
+    let key_px = pm.width();
+    if pm.height() != key_px {
+        return Err(CoreError::Render(format!(
+            "key pixmap {}x{} is not square",
+            key_px,
+            pm.height()
+        )));
+    }
     // Check if entity is "on" for stateful color swapping.
     let entity_on = button
         .state_entity
@@ -134,29 +163,29 @@ pub fn render_button<S: BuildHasher>(
     let font_size = button.font_size.unwrap_or(defaults.font_size);
     let font_name = button.font.as_deref().unwrap_or(&defaults.font);
 
-    let mut pm = create_canvas(bg, key_px)?;
+    fill_canvas(pm, bg)?;
 
     if defaults.border_width > 0 && !active_fill {
-        canvas::draw_border(&mut pm, text_color, defaults.border_width)?;
+        canvas::draw_border(pm, text_color, defaults.border_width)?;
     }
 
     if let Some(icon_pm) = icon {
         let x = icon_x(key_px, icon_pm.width())?;
         let y = icon_y(key_px, label.is_some())?;
-        canvas::composite(&mut pm, icon_pm, x, y);
+        canvas::composite(pm, icon_pm, x, y);
     }
 
     if let Some(ref label) = label {
         if icon.is_some() {
             // Icon present: render text in the bottom portion.
             let label_font_size = font_size.min(ICON_LABEL_MAX_FONT_SIZE);
-            text::render_text_at_bottom(&mut pm, label, text_color, label_font_size, font_name)?;
+            text::render_text_at_bottom(pm, label, text_color, label_font_size, font_name)?;
         } else {
-            text::render_text(&mut pm, label, text_color, font_size, font_name)?;
+            text::render_text(pm, label, text_color, font_size, font_name)?;
         }
     }
 
-    Ok(pm)
+    Ok(())
 }
 
 /// Render a blank (black) key.
@@ -164,8 +193,16 @@ pub fn render_button<S: BuildHasher>(
 /// # Errors
 /// Returns `CoreError::Render` if canvas creation fails (`key_px` of 0).
 pub fn render_blank(key_px: u32) -> Result<Pixmap, CoreError> {
-    create_canvas("#000000", key_px)
+    create_canvas(BLANK, key_px)
 }
+
+/// [`render_blank`] into a caller-owned pixmap.
+pub fn render_blank_into(pm: &mut Pixmap) {
+    pm.fill(tiny_skia::Color::BLACK);
+}
+
+/// Background of a blank key.
+const BLANK: &str = "#000000";
 
 #[cfg(test)]
 mod tests {
@@ -396,5 +433,84 @@ mod tests {
             cold_blue > cold_red,
             "18.0C should render blue-dominant, got r={cold_red} b={cold_blue}"
         );
+    }
+
+    /// Buttons covering label, icon, outline, on-state and threshold paths.
+    fn into_cases() -> Vec<(
+        crate::schema::ButtonConfig,
+        ButtonDefaults,
+        HashMap<String, String>,
+        bool,
+    )> {
+        let mut on_states = HashMap::new();
+        on_states.insert("light.a".to_string(), "on".to_string());
+        on_states.insert("sensor.keller_temperature".to_string(), "27.2".to_string());
+
+        let mut on_button = plain_button();
+        on_button.label = Some("On".into());
+        on_button.state_entity = Some("light.a".into());
+        on_button.on_background = Some("#112233".into());
+
+        let mut hot = button_with_label("{value}", Some("sensor.keller_temperature"));
+        hot.thresholds = comfort_bands();
+        hot.font_size = Some(30.0);
+
+        let mut two_lines = button_with_label("Licht\nKueche", None);
+        two_lines.background = Some("#1E88E5".into());
+
+        vec![
+            (two_lines, ButtonDefaults::default(), HashMap::new(), false),
+            (plain_button(), bordered_defaults(1), HashMap::new(), false),
+            (on_button, bordered_defaults(1), on_states.clone(), false),
+            (hot, bordered_defaults(2), on_states, false),
+            (
+                button_with_label("A", None),
+                ButtonDefaults::default(),
+                HashMap::new(),
+                true,
+            ),
+        ]
+    }
+
+    #[test]
+    fn render_button_into_matches_render_button() {
+        let mut icon = Pixmap::new(10, 10).unwrap();
+        icon.fill(tiny_skia::Color::from_rgba8(0, 0, 255, 255));
+        for key_px in [114_u32, 72] {
+            // One reused pixmap, dirty from the previous case, like the
+            // panel firmware uses it.
+            let mut reused = Pixmap::new(key_px, key_px).unwrap();
+            reused.fill(tiny_skia::Color::from_rgba8(1, 2, 3, 4));
+            for (i, (button, defaults, states, with_icon)) in into_cases().iter().enumerate() {
+                let icon = with_icon.then_some(&icon);
+                let owned = render_button(button, defaults, states, key_px, icon).unwrap();
+                render_button_into(&mut reused, button, defaults, states, icon).unwrap();
+                assert!(
+                    owned.data() == reused.data(),
+                    "case {i} at {key_px} px differs"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn render_button_into_rejects_a_non_square_pixmap() {
+        let mut pm = Pixmap::new(114, 120).unwrap();
+        let err = render_button_into(
+            &mut pm,
+            &plain_button(),
+            &ButtonDefaults::default(),
+            &HashMap::<String, String>::new(),
+            None,
+        );
+        assert!(matches!(err, Err(CoreError::Render(_))));
+    }
+
+    #[test]
+    fn render_blank_into_matches_render_blank() {
+        let mut pm = Pixmap::new(114, 114).unwrap();
+        pm.fill(tiny_skia::Color::from_rgba8(9, 9, 9, 9));
+        render_blank_into(&mut pm);
+        assert!(pm.data() == render_blank(114).unwrap().data());
     }
 }

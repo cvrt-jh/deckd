@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `deckd-core`: allocation-free rendering for small targets:
+  `render_button_into` / `render_blank_into` render into a caller-owned
+  pixmap, `render_text_coverage` lays text out like `render_text` but hands
+  each covered pixel to a callback (same pixels as the allocating forms)
 - `[deckd.defaults] border_width`: pixel outline in the key's text color while
   the key shows no active fill (default 0 = none; the panel accepts up to 4)
 - `deckd-core` crate (`crates/core`): config schema, parsing, validation and env
