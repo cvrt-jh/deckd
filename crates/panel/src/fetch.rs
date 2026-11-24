@@ -3,7 +3,10 @@
 //!
 //! The firmware's HTTP client feeds [`read_capped`] through a closure, so the
 //! cap is enforced here on the bytes actually received, never on the
-//! server's `Content-Length`.
+//! server's `Content-Length`; that header only serves to detect a body cut
+//! short. [`read_timeout`] spreads one overall deadline over the reads.
+
+use std::time::Duration;
 
 use crate::config::{HaOrigin, PanelError, MAX_CONFIG_BYTES};
 
@@ -15,6 +18,14 @@ pub const READ_CHUNK: usize = 1024;
 pub enum CappedReadError<E> {
     /// More than the cap arrived; reading stopped at cap + 1 bytes.
     TooLarge,
+    /// The body ended after `got` bytes, but `Content-Length` said
+    /// `expected` (the connection closed early).
+    LengthMismatch {
+        /// Bytes received.
+        got: usize,
+        /// `Content-Length` of the response.
+        expected: u64,
+    },
     /// The reader failed.
     Read(E),
 }
@@ -55,15 +66,22 @@ fn valid_panel_name(name: &str) -> bool {
 /// return the count, `0` at the end) and stop as soon as more than
 /// [`MAX_CONFIG_BYTES`] arrived.
 ///
+/// `content_length` is the response's `Content-Length`, if it had one. It
+/// never raises the cap; it only rejects early when it already exceeds the
+/// cap, and turns an end of body before that many bytes (a connection
+/// closed early) into [`CappedReadError::LengthMismatch`].
+///
 /// See [`read_capped_to`].
 ///
 /// # Errors
-/// [`CappedReadError::TooLarge`] past the cap, [`CappedReadError::Read`]
-/// when `read` fails.
+/// [`CappedReadError::TooLarge`] past the cap,
+/// [`CappedReadError::LengthMismatch`] for a body shorter or longer than
+/// `content_length`, [`CappedReadError::Read`] when `read` fails.
 pub fn read_capped<E>(
     read: impl FnMut(&mut [u8]) -> Result<usize, E>,
+    content_length: Option<u64>,
 ) -> Result<Vec<u8>, CappedReadError<E>> {
-    read_capped_to(read, MAX_CONFIG_BYTES)
+    read_capped_to(read, MAX_CONFIG_BYTES, content_length)
 }
 
 /// [`read_capped`] with an explicit cap.
@@ -77,20 +95,49 @@ pub fn read_capped<E>(
 pub fn read_capped_to<E>(
     mut read: impl FnMut(&mut [u8]) -> Result<usize, E>,
     cap: usize,
+    content_length: Option<u64>,
 ) -> Result<Vec<u8>, CappedReadError<E>> {
+    if content_length.is_some_and(|len| usize::try_from(len).map_or(true, |len| len > cap)) {
+        return Err(CappedReadError::TooLarge);
+    }
     let mut body = Vec::new();
     let mut chunk = [0u8; READ_CHUNK];
     loop {
         // Room up to one byte past the cap: that byte proves the body is
-        // too large without reading any further.
-        let room = (cap + 1 - body.len()).min(READ_CHUNK);
+        // too large without reading any further. `body.len() <= cap` here.
+        let room = cap
+            .saturating_add(1)
+            .saturating_sub(body.len())
+            .min(READ_CHUNK);
         let n = read(&mut chunk[..room]).map_err(CappedReadError::Read)?;
         if n == 0 {
-            return Ok(body);
+            return match content_length {
+                Some(expected) if u64::try_from(body.len()).ok() != Some(expected) => {
+                    Err(CappedReadError::LengthMismatch {
+                        got: body.len(),
+                        expected,
+                    })
+                }
+                _ => Ok(body),
+            };
         }
         body.extend_from_slice(&chunk[..n.min(room)]);
         if body.len() > cap {
             return Err(CappedReadError::TooLarge);
         }
     }
+}
+
+/// Shortest socket timeout [`read_timeout`] hands out.
+pub const MIN_READ_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Socket timeout for the next step of a download that started `elapsed`
+/// ago and may take `total`: the time left, but at least
+/// [`MIN_READ_TIMEOUT`]; `None` once the deadline has passed (stop, do not
+/// read again). A download therefore ends within `total` plus at most
+/// [`MIN_READ_TIMEOUT`].
+#[must_use]
+pub fn read_timeout(elapsed: Duration, total: Duration) -> Option<Duration> {
+    let left = total.checked_sub(elapsed).filter(|left| !left.is_zero())?;
+    Some(left.max(MIN_READ_TIMEOUT))
 }
