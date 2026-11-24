@@ -485,17 +485,18 @@ unsafe fn finish(req: *mut sys::httpd_req_t, outcome: Result<(), Reject>) {
             Ok(()) => respond(req, c"200 OK", "ota: update applied, rebooting\n"),
             Err(reject) => respond(req, reject.status_line(), reject.body()),
         }
-        let fd = sys::httpd_req_to_sockfd(req);
-        let server = (*req).handle;
-        if let Err(err) = sys::esp!(sys::httpd_req_async_handler_complete(req)) {
-            log::warn!("ota: complete async request: {err}");
-        }
         // Uploads never keep the connection: leftover bytes of a failed
-        // body must not be parsed as a new request.
+        // body must not be parsed as a new request. The close is queued
+        // while the request still owns the socket, so it cannot hit a new
+        // connection that reuses the fd after the complete.
+        let fd = sys::httpd_req_to_sockfd(req);
         if fd >= 0 {
-            if let Err(err) = sys::esp!(sys::httpd_sess_trigger_close(server, fd)) {
+            if let Err(err) = sys::esp!(sys::httpd_sess_trigger_close((*req).handle, fd)) {
                 log::warn!("ota: close socket: {err}");
             }
+        }
+        if let Err(err) = sys::esp!(sys::httpd_req_async_handler_complete(req)) {
+            log::warn!("ota: complete async request: {err}");
         }
     }
 }
