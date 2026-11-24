@@ -39,7 +39,7 @@ name = "Lights"
 key = 0
 label = "Ceiling"
 state_entity = "light.ceiling"
-on_press = { action = "http", method = "POST", url = "${HA_URL}/api/services/light/toggle?token=${HA_TOKEN}" }
+on_press = { action = "http", method = "post", url = "${HA_URL}/api/services/light/toggle", headers = { "X-HA-Access" = "$HA_TOKEN" } }
 
 [[pages.lights.buttons]]
 key = 15

@@ -96,6 +96,23 @@ pub enum PanelError {
         /// Button key.
         key: u8,
     },
+    /// An http action puts the HA token into its URL or body; it is allowed
+    /// in header values only (ESP-IDF logs a URL it cannot parse in full).
+    #[error("page '{page}' key {key}: the HA token is only allowed in header values")]
+    TokenOutsideHeader {
+        /// Page id.
+        page: String,
+        /// Button key.
+        key: u8,
+    },
+    /// An http action with a method other than GET, POST, PUT or DELETE.
+    #[error("page '{page}' key {key}: method must be GET, POST, PUT or DELETE")]
+    Method {
+        /// Page id.
+        page: String,
+        /// Button key.
+        key: u8,
+    },
     /// An http action URL that does not parse.
     #[error("page '{page}' key {key}: the action URL is not a valid URL")]
     InvalidUrl {
@@ -121,6 +138,14 @@ pub enum PanelError {
     /// origin; no request is built.
     #[error("the HA token is only allowed for the HA origin")]
     TokenScope,
+    /// [`resolve_http`]: the token placeholder appears in the URL or the
+    /// body; no request is built.
+    #[error("the HA token is only allowed in header values")]
+    RequestTokenOutsideHeader,
+    /// [`resolve_http`]: the method is not GET, POST, PUT or DELETE; no
+    /// request is built.
+    #[error("method must be GET, POST, PUT or DELETE")]
+    RequestMethod,
     /// [`resolve_http`]: the request URL does not parse.
     #[error("the request URL is not a valid URL")]
     RequestUrl,
@@ -439,6 +464,12 @@ fn check_button(
                 Err(PanelError::RequestControlChar) => {
                     errors.push(PanelError::ControlChar { page, key });
                 }
+                Err(PanelError::RequestTokenOutsideHeader) => {
+                    errors.push(PanelError::TokenOutsideHeader { page, key });
+                }
+                Err(PanelError::RequestMethod) => {
+                    errors.push(PanelError::Method { page, key });
+                }
                 Err(_) => errors.push(PanelError::InvalidUrl { page, key }),
             }
         }
@@ -448,13 +479,17 @@ fn check_button(
 
 /// Fill the token into an http action and build the request.
 ///
-/// Both `${HA_TOKEN}` and `$HA_TOKEN` (deckd's variable syntax) in the URL,
-/// a header value or the body count as a token use. A request with a token
-/// use is built only when the URL before and after substitution both parse
-/// to the HA origin; the URL is returned in its normalized serialization, so
-/// the HTTP client sends exactly what was checked.
+/// Both `${HA_TOKEN}` and `$HA_TOKEN` (deckd's variable syntax) count as a
+/// token use. The token is filled into header values only; in the URL or
+/// the body it is refused. A request with a token use is built only when
+/// the URL before and after substitution both parse to the HA origin; the
+/// URL is returned in its normalized serialization, so the HTTP client sends
+/// exactly what was checked.
 ///
 /// # Errors
+/// [`PanelError::RequestMethod`] for a method other than GET, POST, PUT or
+/// DELETE (any case), [`PanelError::RequestTokenOutsideHeader`] for the
+/// token placeholder in the URL or body,
 /// [`PanelError::RequestControlChar`] for CR, LF or NUL in the URL, a header
 /// name or a header value (before or after the token is filled in),
 /// [`PanelError::TokenScope`] for a token use outside the HA origin (also
@@ -475,12 +510,29 @@ pub fn resolve_http(
     else {
         return Err(PanelError::NotHttp);
     };
+    if HttpMethod::parse(method).is_none() {
+        return Err(PanelError::RequestMethod);
+    }
     if has_control(url)
         || headers
             .iter()
             .any(|(n, v)| has_control(n) || has_control(v))
     {
         return Err(PanelError::RequestControlChar);
+    }
+    // The token goes into header values only: a URL ends up in ESP-IDF log
+    // lines when it cannot be parsed, and a body is echoed by some services.
+    let outside = Cell::new(false);
+    for text in std::iter::once(url.as_str()).chain(body.as_deref()) {
+        expand_vars(text, |name| {
+            (name == HA_TOKEN_VAR).then(|| {
+                outside.set(true);
+                String::new()
+            })
+        });
+    }
+    if outside.get() {
+        return Err(PanelError::RequestTokenOutsideHeader);
     }
 
     let used = Cell::new(false);

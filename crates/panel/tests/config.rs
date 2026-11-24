@@ -259,7 +259,7 @@ fn token_never_sent_to_foreign_origin() {
         assert!(
             matches!(
                 resolve_http(act, &origin, &tok),
-                Err(PanelError::TokenScope)
+                Err(PanelError::TokenScope | PanelError::RequestTokenOutsideHeader)
             ),
             "token leaked for a foreign request"
         );
@@ -294,12 +294,12 @@ fn token_resolved_for_ha_origin() {
         Some("{\"entity_id\": \"switch.desk_lamp\"}")
     );
 
-    // A token in the query string is a token use under the same rule.
+    // Any header value may carry the token (here the bare `$HA_TOKEN` form),
+    // and the method passes in any case.
     let req = resolve_http(action(&cfg, "lights", 0), &origin, &tok).expect("HA request");
-    assert_eq!(
-        req.url,
-        format!("http://10.0.9.11:8123/api/services/light/toggle?token={TOKEN}")
-    );
+    assert_eq!(req.url, "http://10.0.9.11:8123/api/services/light/toggle");
+    assert_eq!(header(&req, "X-HA-Access"), Some(TOKEN));
+    assert_eq!(req.method, "post");
 
     // The bare `$HA_TOKEN` form is substituted too (same expansion as deckd).
     let req = resolve_http(
@@ -324,8 +324,118 @@ fn token_cannot_build_the_origin() {
     // token that would complete the HA origin does not count.
     let tok = HaToken::new("10.0.9.11:8123".to_string());
     assert!(matches!(
-        resolve_http(&http("http://${HA_TOKEN}/x", &[], None), &origin(), &tok),
+        resolve_http(
+            &http("http://x/x", &[("Host", "${HA_TOKEN}")], None),
+            &origin(),
+            &tok
+        ),
         Err(PanelError::TokenScope)
+    ));
+    // In the URL it is refused before any origin check.
+    assert!(matches!(
+        resolve_http(&http("http://${HA_TOKEN}/x", &[], None), &origin(), &tok),
+        Err(PanelError::RequestTokenOutsideHeader)
+    ));
+}
+
+#[test]
+fn token_only_in_header_values() {
+    let origin = origin();
+    let tok = token();
+    for act in [
+        http("http://10.0.9.11:8123/x?t=${HA_TOKEN}", &[], None),
+        http("http://10.0.9.11:8123/${HA_TOKEN}/x", &[], None),
+        http("http://10.0.9.11:8123/x#$HA_TOKEN", &[], None),
+        http(
+            "http://10.0.9.11:8123/x",
+            &[],
+            Some(r#"{"token":"${HA_TOKEN}"}"#),
+        ),
+        http("http://10.0.9.11:8123/x", &[], Some("t=$HA_TOKEN")),
+    ] {
+        assert!(matches!(
+            resolve_http(&act, &origin, &tok),
+            Err(PanelError::RequestTokenOutsideHeader)
+        ));
+    }
+    // Known-answer control: the same request with the token in a header
+    // resolves.
+    let ok = resolve_http(
+        &http(
+            "http://10.0.9.11:8123/x",
+            &[("Authorization", "Bearer ${HA_TOKEN}")],
+            Some(r#"{"a":1}"#),
+        ),
+        &origin,
+        &tok,
+    )
+    .expect("token in a header value is fine");
+    assert_eq!(ok.body.as_deref(), Some(r#"{"a":1}"#));
+}
+
+#[test]
+fn check_rejects_token_in_url_or_body() {
+    let config = |on_press: &str| {
+        format!(
+            "[deckd]\nlayout = \"4x4\"\n[deckd.defaults]\nfont = \"jb-bold\"\n\
+             [pages.home]\nname = \"Home\"\n[[pages.home.buttons]]\nkey = 3\n\
+             on_press = {on_press}\n"
+        )
+    };
+    for on_press in [
+        r#"{ action = "http", url = "${HA_URL}/api/x?token=${HA_TOKEN}" }"#,
+        r#"{ action = "http", method = "POST", url = "${HA_URL}/api/x", body = "$HA_TOKEN" }"#,
+    ] {
+        assert_eq!(
+            errors(&config(on_press)),
+            vec![PanelError::TokenOutsideHeader {
+                page: "home".to_string(),
+                key: 3
+            }],
+            "{on_press}"
+        );
+    }
+    // Known-answer control: a header value is accepted.
+    check(&config(
+        r#"{ action = "http", url = "${HA_URL}/api/x", headers = { Authorization = "Bearer ${HA_TOKEN}" } }"#,
+    ))
+    .expect("token in a header passes");
+}
+
+#[test]
+fn check_rejects_unsupported_methods() {
+    let config = |method: &str| {
+        format!(
+            "[deckd]\nlayout = \"4x4\"\n[deckd.defaults]\nfont = \"jb-bold\"\n\
+             [pages.home]\nname = \"Home\"\n[[pages.home.buttons]]\nkey = 2\n\
+             on_press = {{ action = \"http\", method = \"{method}\", url = \"${{HA_URL}}/api/x\" }}\n"
+        )
+    };
+    for method in ["PATCH", "HEAD", "OPTIONS", "", "GET "] {
+        assert_eq!(
+            errors(&config(method)),
+            vec![PanelError::Method {
+                page: "home".to_string(),
+                key: 2
+            }],
+            "method {method:?}"
+        );
+    }
+    for method in ["GET", "post", "Put", "delete"] {
+        check(&config(method)).expect("supported method passes");
+    }
+    assert!(matches!(
+        resolve_http(
+            &ActionConfig::Http {
+                method: "PATCH".to_string(),
+                url: "http://10.0.9.11:8123/x".to_string(),
+                headers: HashMap::new(),
+                body: None,
+            },
+            &origin(),
+            &token()
+        ),
+        Err(PanelError::RequestMethod)
     ));
 }
 

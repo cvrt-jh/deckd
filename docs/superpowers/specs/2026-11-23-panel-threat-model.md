@@ -50,7 +50,9 @@ do, which is almost every service and every state, including `button.kneipe_unlo
 ### A1 Token exfiltration via spoofed config
 - Threat: a forged `/local/` config points an action URL at a foreign host with
   `${HA_TOKEN}` in a header, or hides the host in userinfo (`http://<ha>@evil/`).
-- Invariant: `${HA_TOKEN}` is expanded only for URLs whose origin equals the HA
+- Invariant: `${HA_TOKEN}` is allowed in header values only (in a URL or body
+  the config check and `resolve_http` refuse it: ESP-IDF logs a URL it cannot
+  parse in full). It is expanded only for URLs whose origin equals the HA
   origin in NVS, compared on a real URL parse that rejects userinfo; any other
   origin gets no token and fails the config check. Action requests and the config
   fetch never follow redirects; this is enforced by the HTTP client configuration
