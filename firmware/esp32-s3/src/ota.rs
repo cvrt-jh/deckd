@@ -367,6 +367,12 @@ fn worker(jobs: &Receiver<Job>) {
 fn receive(req: *mut sys::httpd_req_t, upload: &Upload) -> Result<String, Reject> {
     let running = running_version().ok_or(Reject::Internal)?;
     let started = Instant::now();
+    // SAFETY: plain query; a pointer into the static partition table or
+    // null. EspOta writes to the same partition.
+    let part = unsafe { sys::esp_ota_get_next_update_partition(ptr::null()) };
+    if part.is_null() {
+        return Err(Reject::Internal);
+    }
     let mut ota = EspOta::new().map_err(|_| Reject::Internal)?;
     let size = usize::try_from(sys::OTA_WITH_SEQUENTIAL_WRITES).map_err(|_| Reject::Internal)?;
     // Sequential writes: each sector is erased as the data reaches it.
@@ -376,7 +382,7 @@ fn receive(req: *mut sys::httpd_req_t, upload: &Upload) -> Result<String, Reject
     let mut buf = vec![0u8; CHUNK];
     receive_image(
         &mut HttpBody(req),
-        SlotSink { update },
+        SlotSink { update, part },
         upload,
         &running,
         &OTA_PUBKEY,
@@ -401,9 +407,10 @@ impl BodySource for HttpBody {
     }
 }
 
-/// The update of the inactive slot.
+/// The update of the inactive slot (`part`, the partition `update` writes).
 struct SlotSink<'a> {
     update: EspOtaUpdate<'a>,
+    part: *const sys::esp_partition_t,
 }
 
 impl ImageSink for SlotSink<'_> {
@@ -411,16 +418,51 @@ impl ImageSink for SlotSink<'_> {
         self.update.write(chunk).map_err(|_| Reject::Image)
     }
 
+    /// Abort, then erase the image header, so a half-written or rejected
+    /// image can never be booted (not even as the bootloader's fallback).
     fn abort(self) {
         if let Err(err) = self.update.abort() {
             log::warn!("ota: abort: {err}");
         }
+        erase_head(self.part);
     }
 
     /// `esp_ota_end` checks the image (magic, segments, appended SHA-256),
-    /// then the boot partition is set.
+    /// then the boot partition is set. If that fails the header is erased.
     fn complete(self) -> Result<(), Reject> {
-        self.update.complete().map_err(|_| Reject::Image)
+        let part = self.part;
+        self.update.complete().map_err(|_| {
+            erase_head(part);
+            Reject::Image
+        })
+    }
+}
+
+/// Bytes erased at the start of an aborted slot: one flash sector, which
+/// holds the image header (magic 0xE9).
+const ERASE_HEAD: usize = 4096;
+
+/// Erase the first sector of `part` and log the first word read back
+/// (`0xffffffff` when erased).
+fn erase_head(part: *const sys::esp_partition_t) {
+    // SAFETY: `part` is the non-null update partition from the static
+    // partition table; no update is open on it any more.
+    let erased = sys::esp!(unsafe { sys::esp_partition_erase_range(part, 0, ERASE_HEAD) });
+    if let Err(err) = erased {
+        log::error!("ota: erase of the aborted image failed: {err}");
+        return;
+    }
+    let mut word = [0u8; 4];
+    // SAFETY: as above; `word` is writable for 4 bytes.
+    let read = sys::esp!(unsafe {
+        sys::esp_partition_read(part, 0, word.as_mut_ptr().cast(), word.len())
+    });
+    match read {
+        Ok(()) => log::info!(
+            "ota: aborted image erased, slot head now {:#010x}",
+            u32::from_le_bytes(word)
+        ),
+        Err(err) => log::warn!("ota: aborted image erased, read back failed: {err}"),
     }
 }
 
