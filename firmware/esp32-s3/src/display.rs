@@ -478,6 +478,9 @@ impl Display {
             FreeRtos::delay_ms(1);
         }
         let waited = start.elapsed();
+        // On timeout the back buffer is synced and drawn anyway: a stale
+        // screen is worse than one torn frame. The scan-out may then still
+        // read this buffer (see the SAFETY note in `frames`).
         if !flipped {
             log::warn!(
                 "display: no frame finished within {} ms after the swap; syncing the back \
@@ -512,9 +515,15 @@ impl Display {
         // u16-aligned and initialised), never freed while the panel lives
         // (it is never deleted). Only this `Display` writes them, and
         // `&mut self` rules out another Rust reference. The driver's ISR
-        // only reads them: the front all the time, the back only until
+        // only reads them (C memcpy into the bounce buffers, never a Rust
+        // reference): the front all the time, the back normally only until
         // `settle` has seen the frame after a swap, which every writer
-        // waits for first.
+        // waits for first. Exception: when that wait hits `FLIP_TIMEOUT`,
+        // `settle` logs a warning and the back buffer is written anyway, so
+        // the scan-out may still be reading it. Only the hardware reads it
+        // then, so there is no Rust-level aliasing; plain u16 pixels have no
+        // validity invariant and the ISR runs on this core, so the worst
+        // case is one torn frame on screen.
         unsafe {
             (
                 core::slice::from_raw_parts(self.fbs[self.front].cast_const(), len),
