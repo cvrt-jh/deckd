@@ -243,6 +243,10 @@ unsafe extern "C" fn handle_post(req: *mut sys::httpd_req_t) -> sys::esp_err_t {
         );
         // SAFETY: `req` is the live request of this handler call.
         unsafe { respond(req, reject.status_line(), reject.body()) };
+        // A failing handler makes ESP-IDF close the socket at once instead
+        // of reading the rest of the body on the server task (a slow client
+        // could hold it for long).
+        return sys::ESP_FAIL;
     }
     sys::ESP_OK
 }
