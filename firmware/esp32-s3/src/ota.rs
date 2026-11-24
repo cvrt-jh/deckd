@@ -20,7 +20,10 @@
 //! and only when both pass does `complete()` validate the image and set the
 //! boot partition. Any failure aborts the update (no boot change) and
 //! answers a fixed message. The server allows 2 sockets, and a socket that
-//! receives nothing for 30 s is closed.
+//! receives nothing for 30 s is closed; an accepted body must arrive within
+//! 120 s and at 16 KiB/s on average from 10 s on. The gate itself
+//! (`receive_image`, host-tested) lives in `deckd_panel_logic::ota`; this
+//! module provides its body source and its sink (the inactive slot).
 //!
 //! The upload runs on its own thread (`ota`) as an ESP-IDF async request,
 //! so the server task stays free to answer a parallel upload with 409.
@@ -31,13 +34,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _, Result};
 use deckd_panel_logic::ota::{
-    accept_version, check_upload, verify, ImageHasher, ImageHead, Reject, Upload, UploadHeaders,
+    check_upload, receive_image, BodySource, ImageSink, Reject, Upload, UploadHeaders,
 };
-use esp_idf_svc::ota::EspOta;
+use esp_idf_svc::ota::{EspOta, EspOtaUpdate};
 use esp_idf_svc::sys;
 
 include!(concat!(env!("OUT_DIR"), "/ota_pubkey.rs"));
@@ -358,81 +361,67 @@ fn worker(jobs: &Receiver<Job>) {
     }
 }
 
-/// Stream the body into the inactive slot, then verify the signature and
-/// the version; `complete()` (validate + set boot) only when both pass.
-/// Every failure aborts the update. Returns the new version.
+/// Run the gate of `deckd_panel_logic::ota::receive_image` (stream + hash,
+/// signature, version, deadline and minimum rate) with the request body as
+/// the source and the inactive slot as the sink. Returns the new version.
 fn receive(req: *mut sys::httpd_req_t, upload: &Upload) -> Result<String, Reject> {
     let running = running_version().ok_or(Reject::Internal)?;
+    let started = Instant::now();
     let mut ota = EspOta::new().map_err(|_| Reject::Internal)?;
     let size = usize::try_from(sys::OTA_WITH_SEQUENTIAL_WRITES).map_err(|_| Reject::Internal)?;
     // Sequential writes: each sector is erased as the data reaches it.
-    let mut update = ota
+    let update = ota
         .initiate_update_with_known_size(size)
         .map_err(|_| Reject::Internal)?;
-    let mut hasher = ImageHasher::new();
-    let mut head = ImageHead::new();
-    match stream(req, upload.len, &mut hasher, &mut head, |chunk| {
-        update.write(chunk).map_err(|_| Reject::Image)
-    }) {
-        Ok(()) => {}
-        Err(reject) => {
-            abort(update);
-            return Err(reject);
-        }
-    }
-    if verify(&hasher.finish(), &upload.signature, &OTA_PUBKEY).is_err() {
-        abort(update);
-        return Err(Reject::Signature);
-    }
-    let Some(candidate) = head.version().map(str::to_owned) else {
-        abort(update);
-        return Err(Reject::Version);
-    };
-    if !accept_version(&running, &candidate) {
-        abort(update);
-        return Err(Reject::Version);
-    }
-    // `esp_ota_end` checks the image (magic, segments, appended SHA-256),
-    // then the boot partition is set.
-    update.complete().map_err(|_| Reject::Image)?;
-    Ok(candidate)
-}
-
-fn abort(update: esp_idf_svc::ota::EspOtaUpdate<'_>) {
-    if let Err(err) = update.abort() {
-        log::warn!("ota: abort: {err}");
-    }
-}
-
-/// Read exactly `len` body bytes into `hasher`, `head` and `write`.
-fn stream(
-    req: *mut sys::httpd_req_t,
-    len: usize,
-    hasher: &mut ImageHasher,
-    head: &mut ImageHead,
-    mut write: impl FnMut(&[u8]) -> Result<(), Reject>,
-) -> Result<(), Reject> {
     let mut buf = vec![0u8; CHUNK];
-    let mut left = len;
-    while left > 0 {
-        let want = left.min(CHUNK);
-        // SAFETY: `req` is our async request copy; `buf` is writable for
-        // `want <= CHUNK` bytes.
-        let got = unsafe { sys::httpd_req_recv(req, buf.as_mut_ptr().cast::<c_char>(), want) };
+    receive_image(
+        &mut HttpBody(req),
+        SlotSink { update },
+        upload,
+        &running,
+        &OTA_PUBKEY,
+        &|| started.elapsed(),
+        &mut buf,
+    )
+}
+
+/// The body of the async request copy owned by the `ota` thread.
+struct HttpBody(*mut sys::httpd_req_t);
+
+impl BodySource for HttpBody {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, Reject> {
+        // SAFETY: the request copy is owned by the `ota` thread for the whole
+        // upload; `buf` is writable for its length.
+        let got =
+            unsafe { sys::httpd_req_recv(self.0, buf.as_mut_ptr().cast::<c_char>(), buf.len()) };
         if got == sys::HTTPD_SOCK_ERR_TIMEOUT {
             return Err(Reject::Timeout);
         }
-        let got = usize::try_from(got).map_err(|_| Reject::Image)?;
-        if got == 0 {
-            return Err(Reject::Image);
-        }
-        let chunk = buf.get(..got).ok_or(Reject::Internal)?;
-        hasher.update(chunk);
-        head.feed(chunk);
-        write(chunk)?;
-        left = left.saturating_sub(got);
+        usize::try_from(got).map_err(|_| Reject::Image)
     }
-    Ok(())
+}
+
+/// The update of the inactive slot.
+struct SlotSink<'a> {
+    update: EspOtaUpdate<'a>,
+}
+
+impl ImageSink for SlotSink<'_> {
+    fn write(&mut self, chunk: &[u8]) -> Result<(), Reject> {
+        self.update.write(chunk).map_err(|_| Reject::Image)
+    }
+
+    fn abort(self) {
+        if let Err(err) = self.update.abort() {
+            log::warn!("ota: abort: {err}");
+        }
+    }
+
+    /// `esp_ota_end` checks the image (magic, segments, appended SHA-256),
+    /// then the boot partition is set.
+    fn complete(self) -> Result<(), Reject> {
+        self.update.complete().map_err(|_| Reject::Image)
+    }
 }
 
 /// Answer an async request, close its socket and free it.

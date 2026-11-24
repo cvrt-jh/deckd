@@ -4,6 +4,8 @@
 //! whole image file verifies against the compiled-in public key, and its
 //! version is strictly greater than the running one.
 
+use std::time::Duration;
+
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
@@ -184,6 +186,8 @@ pub enum Reject {
     Image,
     /// No byte arrived for the receive timeout.
     Timeout,
+    /// The body broke [`UPLOAD_DEADLINE`] or [`MIN_RATE`].
+    Slow,
     /// Flash or server error on the panel.
     Internal,
 }
@@ -196,7 +200,7 @@ impl Reject {
             Self::Pending => 503,
             Self::Busy => 409,
             Self::TooLarge => 413,
-            Self::Timeout => 408,
+            Self::Timeout | Self::Slow => 408,
             Self::Internal => 500,
             Self::Length
             | Self::SignatureHeader
@@ -213,7 +217,7 @@ impl Reject {
             Self::Pending => c"503 Service Unavailable",
             Self::Busy => c"409 Conflict",
             Self::TooLarge => c"413 Payload Too Large",
-            Self::Timeout => c"408 Request Timeout",
+            Self::Timeout | Self::Slow => c"408 Request Timeout",
             Self::Internal => c"500 Internal Server Error",
             Self::Length
             | Self::SignatureHeader
@@ -236,6 +240,7 @@ impl Reject {
             Self::Version => "ota: version not newer than the running one\n",
             Self::Image => "ota: image invalid\n",
             Self::Timeout => "ota: receive timeout\n",
+            Self::Slow => "ota: upload too slow\n",
             Self::Internal => "ota: internal error\n",
         }
     }
@@ -288,6 +293,130 @@ pub fn check_upload(headers: &UploadHeaders<'_>, slot_size: usize) -> Result<Upl
     let signature = parse_signature(headers.signature.ok_or(Reject::SignatureHeader)?)
         .ok_or(Reject::SignatureHeader)?;
     Ok(Upload { len, signature })
+}
+
+/// Where the received image goes (the inactive OTA slot on the panel).
+/// Exactly one of [`ImageSink::abort`] and [`ImageSink::complete`] is
+/// called, and `complete` only after the signature and the version passed.
+pub trait ImageSink {
+    /// Write the next chunk.
+    ///
+    /// # Errors
+    /// The rejection to answer (the upload is then aborted).
+    fn write(&mut self, chunk: &[u8]) -> Result<(), Reject>;
+
+    /// Drop the update; the boot partition stays as it is.
+    fn abort(self);
+
+    /// Finish the image and make it the boot image.
+    ///
+    /// # Errors
+    /// The rejection to answer; the sink cleans up after itself.
+    fn complete(self) -> Result<(), Reject>;
+}
+
+/// The request body of an accepted upload.
+pub trait BodySource {
+    /// Read up to `buf.len()` bytes; `Ok(0)` means the client closed.
+    ///
+    /// # Errors
+    /// [`Reject::Timeout`] when nothing arrived for the receive timeout, or
+    /// any other rejection for a socket error.
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, Reject>;
+}
+
+/// The whole body must arrive within this time (threat model A8).
+pub const UPLOAD_DEADLINE: Duration = Duration::from_secs(120);
+/// After this time the body must have arrived at [`MIN_RATE`] on average.
+pub const RATE_GRACE: Duration = Duration::from_secs(10);
+/// Minimum average rate in bytes per second, from [`RATE_GRACE`] on.
+pub const MIN_RATE: u64 = 16 * 1024;
+
+/// Whether an upload that received `received` bytes after `elapsed` may go
+/// on: within [`UPLOAD_DEADLINE`], and from [`RATE_GRACE`] on at
+/// [`MIN_RATE`] on average.
+///
+/// # Errors
+/// [`Reject::Slow`] when either limit is broken.
+pub fn check_progress(elapsed: Duration, received: usize) -> Result<(), Reject> {
+    if elapsed > UPLOAD_DEADLINE {
+        return Err(Reject::Slow);
+    }
+    if elapsed >= RATE_GRACE {
+        let received = u128::try_from(received).map_err(|_| Reject::Internal)?;
+        // received / elapsed_s >= MIN_RATE, without division.
+        if received * 1000 < u128::from(MIN_RATE) * elapsed.as_millis() {
+            return Err(Reject::Slow);
+        }
+    }
+    Ok(())
+}
+
+/// Receive an accepted upload: stream exactly `upload.len` body bytes into
+/// `sink` while hashing them, then verify the signature against `pubkey`
+/// (A3), then the image's version against `running` (A9), and only when
+/// both pass `complete` the sink. Every failure aborts the sink. `elapsed`
+/// is the time since the upload started ([`check_progress`] after every
+/// read). Returns the new version.
+///
+/// # Errors
+/// The rejection to answer.
+pub fn receive_image<B: BodySource, S: ImageSink>(
+    body: &mut B,
+    mut sink: S,
+    upload: &Upload,
+    running: &str,
+    pubkey: &[u8; 32],
+    elapsed: &dyn Fn() -> Duration,
+    buf: &mut [u8],
+) -> Result<String, Reject> {
+    match gate(body, &mut sink, upload, running, pubkey, elapsed, buf) {
+        Ok(version) => {
+            sink.complete()?;
+            Ok(version)
+        }
+        Err(reject) => {
+            sink.abort();
+            Err(reject)
+        }
+    }
+}
+
+fn gate<B: BodySource, S: ImageSink>(
+    body: &mut B,
+    sink: &mut S,
+    upload: &Upload,
+    running: &str,
+    pubkey: &[u8; 32],
+    elapsed: &dyn Fn() -> Duration,
+    buf: &mut [u8],
+) -> Result<String, Reject> {
+    if buf.is_empty() {
+        return Err(Reject::Internal);
+    }
+    let mut hasher = ImageHasher::new();
+    let mut head = ImageHead::new();
+    let mut received = 0usize;
+    while received < upload.len {
+        let want = (upload.len - received).min(buf.len());
+        let chunk = buf.get_mut(..want).ok_or(Reject::Internal)?;
+        let got = body.read(chunk)?;
+        if got == 0 {
+            return Err(Reject::Image);
+        }
+        let data = chunk.get(..got).ok_or(Reject::Internal)?;
+        hasher.update(data);
+        head.feed(data);
+        sink.write(data)?;
+        received += got;
+        check_progress(elapsed(), received)?;
+    }
+    verify(&hasher.finish(), &upload.signature, pubkey).map_err(|_| Reject::Signature)?;
+    let candidate = head.version().ok_or(Reject::Version)?;
+    if !accept_version(running, candidate) {
+        return Err(Reject::Version);
+    }
+    Ok(candidate.to_owned())
 }
 
 fn parse_signature(hex: &str) -> Option<[u8; 64]> {
