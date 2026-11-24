@@ -3,6 +3,7 @@
 //! here runs and is tested on the host.
 
 pub mod banner;
+pub mod blink;
 pub mod config;
 pub mod fetch;
 pub mod frame;

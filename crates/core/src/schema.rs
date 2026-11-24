@@ -132,6 +132,13 @@ pub struct ButtonConfig {
     #[serde(default)]
     pub on_text_color: Option<String>,
 
+    /// HA entity ID that makes the key blink while its state is "on" (a
+    /// door that rings): the key alternates every 500 ms between its normal
+    /// look and its "on" look (`on_background` / `on_text_color`). Only the
+    /// touch panel firmware acts on it; the Stream Deck daemon ignores it.
+    #[serde(default)]
+    pub blink_entity: Option<String>,
+
     /// HA entity ID whose live value is substituted into `label`.
     ///
     /// The label may contain a `{value}` placeholder, which is replaced by the

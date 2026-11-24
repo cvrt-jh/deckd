@@ -145,6 +145,7 @@ pub(crate) mod fixtures {
             state_entity: None,
             on_background: None,
             on_text_color: None,
+            blink_entity: None,
             label_entity: entity.map(str::to_string),
             precision: Some(1),
             unknown_text: None,

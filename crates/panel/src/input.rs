@@ -152,6 +152,14 @@ impl Idle {
         outcome
     }
 
+    /// Something other than a touch needs the panel lit (a door rings):
+    /// restart the idle timer as a touch would, so the backlight is full.
+    /// No [`TouchOutcome`]: the next real touch finds the panel awake and
+    /// acts normally.
+    pub fn keep_awake(&mut self, now_ms: u64) {
+        self.last_touch_ms = now_ms;
+    }
+
     /// Backlight percentage to show now: `full` while active, [`DIM_PCT`]
     /// after [`IDLE_DIM_MS`], [`OFF_PCT`] after [`IDLE_OFF_MS`].
     #[must_use]

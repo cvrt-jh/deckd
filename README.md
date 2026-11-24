@@ -168,6 +168,10 @@ Giving Back the folder's colour as its **background** (rather than its text colo
 
 `{count}` and `{total}` work independently of `label_entity`, so a folder needs no value entity of its own. Navigating back re-fetches state, so the badge is current as soon as the home page reappears. Page nesting is arbitrary depth: `back` pops one level, `home` resets to the top.
 
+### Blinking keys (panel only)
+
+`blink_entity = "binary_sensor.door_ringing"` makes a key blink while that entity is `on` (a door that rings): every 500 ms it alternates between its normal look and its "on" look (`on_background` / `on_text_color`), all blinking keys in step. While its `state_entity` is on as well (the door is already unlocked) it shows the "on" look steadily. A ring also turns the panel's backlight up to full. Only the ESP32 touch panel acts on `blink_entity`; the Stream Deck daemon parses and ignores it. The panel accepts only HA entity ids (`domain.object_id`, lowercase letters, digits and underscores) in every entity field.
+
 ### Actions
 
 | Action | Fields | Description |

@@ -162,6 +162,20 @@ mod tests {
     }
 
     #[test]
+    fn blink_entity_parses_and_defaults_to_none() {
+        let text = "[deckd]\n\n[pages.home]\n\n[[pages.home.buttons]]\nkey = 4\n\
+                    blink_entity = \"binary_sensor.buro_ringing\"\n\n\
+                    [[pages.home.buttons]]\nkey = 5\n";
+        let cfg = parse(text).expect("blink_entity parses");
+        let buttons = &cfg.pages["home"].buttons;
+        assert_eq!(
+            buttons[0].blink_entity.as_deref(),
+            Some("binary_sensor.buro_ringing")
+        );
+        assert_eq!(buttons[1].blink_entity, None);
+    }
+
+    #[test]
     fn brightness_over_100_rejected() {
         let err = parse("[deckd]\nbrightness = 101\n").expect_err("101 is too bright");
         assert_eq!(err.to_string(), "config error: brightness must be 0-100");

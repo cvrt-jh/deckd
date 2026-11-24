@@ -139,6 +139,20 @@ pub enum PanelError {
         /// Button key.
         key: u8,
     },
+    /// An entity field (`state_entity`, `label_entity`, `blink_entity` or an
+    /// entry of `count_entities`) that is not an HA entity id.
+    #[error(
+        "page '{page}' key {key}: {field} is not an HA entity id \
+         (domain.object_id of lowercase letters, digits and underscores)"
+    )]
+    EntityId {
+        /// Page id.
+        page: String,
+        /// Button key.
+        key: u8,
+        /// Name of the config field.
+        field: &'static str,
+    },
     /// [`resolve_http`]: CR, LF or NUL in the URL, a header name or a header
     /// value (also after the token was filled in); no request is built.
     #[error("line break or NUL in the request URL or a header")]
@@ -437,6 +451,18 @@ fn redact_quoted(msg: &str) -> String {
     out
 }
 
+/// HA's entity id rule: `domain.object_id`, both non-empty, lowercase ASCII
+/// letters, digits and underscores, exactly one dot.
+fn is_entity_id(id: &str) -> bool {
+    let part = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    id.split_once('.')
+        .is_some_and(|(domain, object)| part(domain) && part(object))
+}
+
 /// CR, LF or NUL: header injection or C-string truncation in the HTTP client.
 fn has_control(text: &str) -> bool {
     text.contains(['\r', '\n', '\0'])
@@ -450,6 +476,33 @@ fn check_button(
 ) {
     let page = page.to_string();
     let key = button.key;
+    let entity_fields = [
+        (
+            "state_entity",
+            button.state_entity.iter().all(|id| is_entity_id(id)),
+        ),
+        (
+            "label_entity",
+            button.label_entity.iter().all(|id| is_entity_id(id)),
+        ),
+        (
+            "blink_entity",
+            button.blink_entity.iter().all(|id| is_entity_id(id)),
+        ),
+        (
+            "count_entities",
+            button.count_entities.iter().all(|id| is_entity_id(id)),
+        ),
+    ];
+    for (field, valid) in entity_fields {
+        if !valid {
+            errors.push(PanelError::EntityId {
+                page: page.clone(),
+                key,
+                field,
+            });
+        }
+    }
     if button.icon.is_some() {
         errors.push(PanelError::Icon {
             page: page.clone(),
@@ -592,7 +645,7 @@ pub fn resolve_http(
 }
 
 /// Every HA entity the config reads, over all pages: `state_entity`,
-/// `label_entity` and `count_entities`.
+/// `label_entity`, `blink_entity` and `count_entities`.
 #[must_use]
 pub fn referenced_entities(cfg: &AppConfig) -> BTreeSet<String> {
     cfg.pages
@@ -603,6 +656,7 @@ pub fn referenced_entities(cfg: &AppConfig) -> BTreeSet<String> {
                 .state_entity
                 .iter()
                 .chain(&button.label_entity)
+                .chain(&button.blink_entity)
                 .chain(&button.count_entities)
         })
         .cloned()

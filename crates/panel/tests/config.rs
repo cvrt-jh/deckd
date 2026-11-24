@@ -516,6 +516,63 @@ fn referenced_entities_all_pages() {
 }
 
 #[test]
+fn blink_entity_is_referenced() {
+    let cfg = check(&one_button(
+        "state_entity = \"binary_sensor.buro_unlocked\"\n\
+         blink_entity = \"binary_sensor.buro_ringing\"",
+    ))
+    .expect("blink_entity passes the check");
+    let refs = referenced_entities(&cfg);
+    assert!(refs.contains("binary_sensor.buro_ringing"), "{refs:?}");
+    assert!(refs.contains("binary_sensor.buro_unlocked"), "{refs:?}");
+}
+
+#[test]
+fn invalid_entity_ids_are_rejected() {
+    for bad in [
+        "",
+        "buro_ringing",
+        "binary_sensor.",
+        ".buro",
+        "binary_sensor.Buro",
+        "binary_sensor.buro ringing",
+        "binary_sensor.buro.ringing",
+        "binary-sensor.buro",
+        "binary_sensor.buro\"",
+    ] {
+        let escaped = bad.replace('"', "\\\"");
+        for field in ["blink_entity", "state_entity", "label_entity"] {
+            assert_eq!(
+                errors(&one_button(&format!("{field} = \"{escaped}\""))),
+                vec![PanelError::EntityId {
+                    page: "home".to_string(),
+                    key: 0,
+                    field,
+                }],
+                "{field} = {bad:?}"
+            );
+        }
+        assert_eq!(
+            errors(&one_button(&format!(
+                "count_entities = [\"light.ok\", \"{escaped}\"]"
+            ))),
+            vec![PanelError::EntityId {
+                page: "home".to_string(),
+                key: 0,
+                field: "count_entities",
+            }],
+            "count_entities with {bad:?}"
+        );
+    }
+    for good in ["binary_sensor.buro_ringing", "sensor.t1", "light.a"] {
+        assert!(
+            check(&one_button(&format!("blink_entity = \"{good}\""))).is_ok(),
+            "{good} is valid"
+        );
+    }
+}
+
+#[test]
 fn errors_name_page_and_key() {
     let text = "[deckd]\nlayout = \"4x4\"\n\n[deckd.defaults]\nfont = \"jb-bold\"\n\n\
         [pages.tools]\n\n[[pages.tools.buttons]]\nkey = 7\n\

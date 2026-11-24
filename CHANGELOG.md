@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `blink_entity` button field: on the ESP32 panel the key alternates every
+  500 ms between its normal and its "on" look while the entity is on (a door
+  rings) and the backlight goes to full; the Stream Deck daemon ignores it.
+  `deckd-core` renders the forced "on" look with `render_button_look_into`
+  and `Look::On`. The panel check rejects entity fields that are not HA
+  entity ids
 - `deckd-core`: allocation-free rendering for small targets:
   `render_button_into` / `render_blank_into` render into a caller-owned
   pixmap, `render_text_coverage` lays text out like `render_text` but hands

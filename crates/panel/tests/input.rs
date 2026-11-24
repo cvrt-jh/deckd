@@ -210,6 +210,28 @@ fn touch_on_off_panel_only_wakes() {
 }
 
 #[test]
+fn ring_wakes_an_off_panel_to_full_and_the_next_touch_acts() {
+    let mut i = Idle::new(0);
+    let ring = IDLE_OFF_MS + 5_000;
+    assert_eq!(i.brightness(ring, 80), OFF_PCT);
+    i.keep_awake(ring);
+    assert_eq!(i.brightness(ring, 80), 80);
+    // The woken panel is awake: the next real touch is not a wake press.
+    assert_eq!(i.on_touch(ring + 2_000), TouchOutcome::Pass);
+}
+
+#[test]
+fn ring_wakes_a_dimmed_panel_and_restarts_the_dim_timer() {
+    let mut i = Idle::new(0);
+    let ring = IDLE_DIM_MS + 1;
+    assert_eq!(i.brightness(ring, 80), DIM_PCT);
+    i.keep_awake(ring);
+    assert_eq!(i.brightness(ring, 80), 80);
+    assert_eq!(i.brightness(ring + IDLE_DIM_MS - 1, 80), 80);
+    assert_eq!(i.brightness(ring + IDLE_DIM_MS, 80), DIM_PCT);
+}
+
+#[test]
 fn clock_before_last_touch_stays_full() {
     let mut i = Idle::new(500_000);
     assert_eq!(i.brightness(1, 80), 80);

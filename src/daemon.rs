@@ -540,6 +540,7 @@ mod tests {
             state_entity: state.map(str::to_string),
             on_background: None,
             on_text_color: None,
+            blink_entity: None,
             label_entity: label.map(str::to_string),
             precision: None,
             unknown_text: None,

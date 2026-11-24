@@ -92,6 +92,32 @@ pub fn render_button_into<S: BuildHasher>(
     states: &HashMap<String, String, S>,
     icon: Option<&Pixmap>,
 ) -> Result<(), CoreError> {
+    render_button_look_into(pm, button, defaults, states, icon, Look::State)
+}
+
+/// Which look a key is rendered with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    /// The look its `state_entity` selects (normal or "on").
+    State,
+    /// The "on" look (`on_background` / `on_text_color`) whatever the
+    /// `state_entity` says; the alternate phase of a blinking key.
+    On,
+}
+
+/// [`render_button_into`] with the look chosen by the caller: [`Look::On`]
+/// renders as if `state_entity` were "on", without touching `states`.
+///
+/// # Errors
+/// As [`render_button_into`].
+pub fn render_button_look_into<S: BuildHasher>(
+    pm: &mut Pixmap,
+    button: &ButtonConfig,
+    defaults: &ButtonDefaults,
+    states: &HashMap<String, String, S>,
+    icon: Option<&Pixmap>,
+    look: Look,
+) -> Result<(), CoreError> {
     let key_px = pm.width();
     if pm.height() != key_px {
         return Err(CoreError::Render(format!(
@@ -101,11 +127,12 @@ pub fn render_button_into<S: BuildHasher>(
         )));
     }
     // Check if entity is "on" for stateful color swapping.
-    let entity_on = button
-        .state_entity
-        .as_ref()
-        .and_then(|eid| states.get(eid))
-        .is_some_and(|s| s == "on");
+    let entity_on = look == Look::On
+        || button
+            .state_entity
+            .as_ref()
+            .and_then(|eid| states.get(eid))
+            .is_some_and(|s| s == "on");
 
     // A folder button counts the devices inside it; any active device lights
     // the folder up via `active_background` / `active_text_color`.
@@ -302,6 +329,65 @@ mod tests {
         b.background = Some("#000000".into());
         b.text_color = Some("#FFC107".into());
         b
+    }
+
+    #[test]
+    fn look_on_renders_like_the_state_entity_on() {
+        let mut button = plain_button();
+        button.label = Some("D".into());
+        button.state_entity = Some("binary_sensor.door".into());
+        button.on_background = Some("#112233".into());
+        button.on_text_color = Some("#000000".into());
+        let mut on = HashMap::new();
+        on.insert("binary_sensor.door".to_string(), "on".to_string());
+        let defaults = bordered_defaults(1);
+        let lit = render_button(&button, &defaults, &on, 72, None).unwrap();
+        let normal = render_button(&button, &defaults, &HashMap::new(), 72, None).unwrap();
+
+        let mut forced = Pixmap::new(72, 72).unwrap();
+        render_button_look_into(
+            &mut forced,
+            &button,
+            &defaults,
+            &HashMap::<String, String>::new(),
+            None,
+            Look::On,
+        )
+        .unwrap();
+        assert_eq!(forced.data(), lit.data());
+        assert_ne!(forced.data(), normal.data());
+
+        let mut state = Pixmap::new(72, 72).unwrap();
+        render_button_look_into(
+            &mut state,
+            &button,
+            &defaults,
+            &HashMap::<String, String>::new(),
+            None,
+            Look::State,
+        )
+        .unwrap();
+        assert_eq!(state.data(), normal.data());
+    }
+
+    #[test]
+    fn look_on_without_on_background_keeps_the_background_and_uses_on_text_color() {
+        let mut button = plain_button();
+        button.text_color = Some("#FFFFFF".into());
+        button.on_text_color = Some("#FFC107".into());
+        let defaults = bordered_defaults(1);
+        let mut pm = Pixmap::new(72, 72).unwrap();
+        render_button_look_into(
+            &mut pm,
+            &button,
+            &defaults,
+            &HashMap::<String, String>::new(),
+            None,
+            Look::On,
+        )
+        .unwrap();
+        assert_eq!(px(&pm, 0, 0), AMBER, "outline in on_text_color");
+        assert_eq!(px(&pm, 1, 1), BLACK, "normal background");
     }
 
     #[test]

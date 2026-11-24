@@ -6,7 +6,9 @@
 //! the action worker and config changes to the HA thread. Keys are redrawn
 //! only when what they show changed: their page, the config, the visible
 //! states of the entities they use, and for key 3 the status dot (8 px,
-//! top-right corner of key 3: green while HA is connected, red otherwise).
+//! top-right corner of key 3: green while HA is connected, red otherwise),
+//! and for a key whose `blink_entity` is on (a door rings) its look, which
+//! flips every 500 ms; a ring also keeps the backlight full.
 //! Each batch of redrawn keys (and each banner) is drawn into the display's
 //! back buffer and shown in one frame ([`Display::present`]).
 
@@ -20,11 +22,12 @@ use anyhow::{ensure, Context as _, Result};
 use deckd_core::layout::{Layout, Rect};
 use deckd_core::page::PageStack;
 use deckd_core::render::canvas::parse_hex_color;
-use deckd_core::render::{render_blank_into, render_button_into};
+use deckd_core::render::{render_blank_into, render_button_look_into, Look};
 use deckd_core::schema::{ActionConfig, AppConfig};
 use deckd_panel_logic::banner::{
     reloading_banner, result_banner, BannerSpec, BannerStyle, FetchOutcome, FetchSource,
 };
+use deckd_panel_logic::blink::{any_ringing, key_look, on_phase};
 use deckd_panel_logic::config::{check_panel_config, referenced_entities};
 use deckd_panel_logic::hw::wrap_text;
 use deckd_panel_logic::input::{Gesture, Idle, PressTracker, TouchOutcome};
@@ -111,6 +114,9 @@ struct KeyView {
     generation: u32,
     page: String,
     inputs: Vec<Option<String>>,
+    /// Normal or "on" look; flips every 500 ms while the key's
+    /// `blink_entity` is on, so only blinking keys are redrawn then.
+    look: Look,
     dot: Option<bool>,
 }
 
@@ -142,6 +148,9 @@ pub struct Ui {
     /// Every key renders into this one pixmap (allocated once: the PSRAM
     /// heap has no room for per-render allocations, see `heapwatch`).
     key_pixmap: Pixmap,
+    /// While a `blink_entity` of the config is on: the blink phase at the
+    /// last loop (`true`: the "on" half); `None` while nothing rings.
+    blink: Option<bool>,
 }
 
 impl Ui {
@@ -185,6 +194,7 @@ impl Ui {
             dirty: true,
             fetched: false,
             boot,
+            blink: None,
         };
         ui.load_cached();
         ui.sync_keys();
@@ -220,6 +230,7 @@ impl Ui {
             if self.states.tick(now) {
                 self.dirty = true;
             }
+            self.update_blink(now);
             self.update_backlight(now);
             self.expire_banner();
             if self.dirty {
@@ -367,6 +378,30 @@ impl Ui {
         // on its next turn).
         self.sync_keys();
         window.finish("reload");
+    }
+
+    /// While a `blink_entity` is on: keep the backlight full (someone is at
+    /// the door) and redraw on every phase change; `sync_keys` then redraws
+    /// only the keys whose look flipped. The end of a ring needs nothing
+    /// here: the entity's push already marked the keys dirty.
+    fn update_blink(&mut self, now: u64) {
+        let ringing = self
+            .config
+            .as_ref()
+            .is_some_and(|config| any_ringing(config, self.states.states()));
+        let blink = ringing.then(|| on_phase(now));
+        match (self.blink, blink) {
+            (None, Some(_)) => log::info!("ui: door ringing, backlight full, keys blink"),
+            (Some(_), None) => log::info!("ui: ringing ended"),
+            _ => {}
+        }
+        if let Some(phase) = blink {
+            self.idle.keep_awake(now);
+            if self.blink != Some(phase) {
+                self.dirty = true;
+            }
+        }
+        self.blink = blink;
     }
 
     fn update_backlight(&mut self, now: u64) {
@@ -537,20 +572,22 @@ impl Ui {
     /// in one frame; keys under the banner wait.
     fn sync_keys(&mut self) {
         self.dirty = false;
+        // One clock reading per pass, so all blinking keys share a phase.
+        let now = self.now_ms();
         let start = Instant::now();
         let mut drawn = 0usize;
         for key in 0..LAYOUT.key_count() {
             if self.banner != Banner::Hidden && TOP_ROW.contains(&key) {
                 continue;
             }
-            let view = self.key_view(key);
+            let view = self.key_view(key, now);
             let Some(slot) = self.drawn.get(usize::from(key)) else {
                 continue;
             };
             if slot.as_ref() == Some(&view) {
                 continue;
             }
-            if let Err(err) = self.draw_key(key, view.dot) {
+            if let Err(err) = self.draw_key(key, view.look, view.dot) {
                 log::error!("display: key {key}: {err:#}");
             }
             drawn += 1;
@@ -579,24 +616,29 @@ impl Ui {
         }
     }
 
-    fn key_view(&self, key: u8) -> KeyView {
-        let inputs = self
+    fn key_view(&self, key: u8, now: u64) -> KeyView {
+        let button = self
             .config
             .as_ref()
-            .and_then(|config| self.pages.button_for_key(config, key))
+            .and_then(|config| self.pages.button_for_key(config, key));
+        let inputs = button
             .map(|button| key_inputs(button, self.states.states()))
             .unwrap_or_default();
+        let look = button.map_or(Look::State, |button| {
+            key_look(button, self.states.states(), now)
+        });
         KeyView {
             generation: self.generation,
             page: self.pages.current().to_string(),
             inputs,
+            look,
             dot: (key == STATUS_KEY && self.links.is_some()).then(|| self.states.connected()),
         }
     }
 
-    /// Render key `key` of the current page (black without a button) and,
-    /// with `dot`, the status dot on it.
-    fn draw_key(&mut self, key: u8, dot: Option<bool>) -> Result<()> {
+    /// Render key `key` of the current page with `look` (black without a
+    /// button) and, with `dot`, the status dot on it.
+    fn draw_key(&mut self, key: u8, look: Look, dot: Option<bool>) -> Result<()> {
         let rect = LAYOUT
             .key_rect(key, SCREEN)
             .with_context(|| format!("no rect for key {key}"))?;
@@ -616,12 +658,13 @@ impl Ui {
             .as_ref()
             .and_then(|config| self.pages.button_for_key(config, key));
         match (self.config.as_ref(), button) {
-            (Some(config), Some(button)) => render_button_into(
+            (Some(config), Some(button)) => render_button_look_into(
                 pixmap,
                 button,
                 &config.deckd.defaults,
                 self.states.states(),
                 None,
+                look,
             )
             .context("render")?,
             _ => render_blank_into(pixmap),

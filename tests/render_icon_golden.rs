@@ -53,6 +53,7 @@ fn icon_button(label: Option<&str>) -> ButtonConfig {
         state_entity: None,
         on_background: None,
         on_text_color: None,
+        blink_entity: None,
         label_entity: None,
         precision: None,
         unknown_text: None,
