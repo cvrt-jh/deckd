@@ -6,8 +6,40 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use deckd_core::schema::ButtonConfig;
+
 /// How long an optimistic flip stays visible without confirmation.
 pub const HOLD_MS: u64 = 3000;
+
+/// Entity domains whose state is `on`/`off`, so a press may flip it at once
+/// ([`StateCache::press`] shows `on` for anything that is not `on`).
+const TOGGLE_DOMAINS: [&str; 4] = ["switch", "light", "input_boolean", "fan"];
+
+/// Whether `entity` belongs to a toggle domain (`switch`, `light`,
+/// `input_boolean`, `fan`); only those get an optimistic flip.
+#[must_use]
+pub fn is_toggle_entity(entity: &str) -> bool {
+    entity
+        .split_once('.')
+        .is_some_and(|(domain, object)| !object.is_empty() && TOGGLE_DOMAINS.contains(&domain))
+}
+
+/// The visible states one key's rendering depends on, in a fixed order
+/// (`state_entity`, `label_entity`, then `count_entities`). A key needs a
+/// redraw only when this changes.
+#[must_use]
+pub fn key_inputs<S: std::hash::BuildHasher>(
+    button: &ButtonConfig,
+    states: &HashMap<String, String, S>,
+) -> Vec<Option<String>> {
+    button
+        .state_entity
+        .iter()
+        .chain(&button.label_entity)
+        .chain(&button.count_entities)
+        .map(|id| states.get(id).cloned())
+        .collect()
+}
 
 /// A flip shown until HA confirms it or the hold ends.
 struct Pending {

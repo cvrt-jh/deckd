@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 
 use deckd_panel_logic::config::HaToken;
 use deckd_panel_logic::ha::{
-    auth_message, parse as parse_with, subscribe_message, HaMessage, MAX_WS_MESSAGE,
+    auth_message, parse as parse_with, subscribe_message, unsubscribe_message, Assembled,
+    HaMessage, MessageAssembler, MAX_WS_MESSAGE,
 };
 use serde_json::Value;
 
@@ -29,10 +30,11 @@ fn parse(text: &str) -> HaMessage {
     parse_with(text, &refs())
 }
 
+/// The updates of an event of subscription 1 (every fixture uses id 1).
 fn entities(msg: HaMessage) -> Vec<(String, Option<String>)> {
     match msg {
-        HaMessage::Entities(list) => list,
-        other => panic!("expected Entities, got {other:?}"),
+        HaMessage::Entities { id: 1, entities } => entities,
+        other => panic!("expected Entities of subscription 1, got {other:?}"),
     }
 }
 
@@ -223,7 +225,10 @@ fn parse_skips_unreferenced_ids() {
     // Known-answer control: with an empty referenced set nothing is kept.
     assert_eq!(
         parse_with(text, &BTreeSet::new()),
-        HaMessage::Entities(Vec::new())
+        HaMessage::Entities {
+            id: 1,
+            entities: Vec::new()
+        }
     );
 }
 
@@ -276,4 +281,125 @@ fn subscribe_message_escapes_entity_ids() {
     let msg: Value =
         serde_json::from_str(&subscribe_message(1, &set)).expect("subscribe message is JSON");
     assert_eq!(msg["entity_ids"][0], "light.\"x\"");
+}
+
+#[test]
+fn event_carries_its_subscription_id() {
+    let text = r#"{"id":7,"type":"event","event":{"a":{"light.a":{"s":"on"}}}}"#;
+    assert_eq!(
+        parse(text),
+        HaMessage::Entities {
+            id: 7,
+            entities: vec![some("light.a", "on")]
+        }
+    );
+}
+
+#[test]
+fn event_without_numeric_id_is_other() {
+    for text in [
+        r#"{"type":"event","event":{"a":{"light.a":{"s":"on"}}}}"#,
+        r#"{"id":"7","type":"event","event":{"a":{"light.a":{"s":"on"}}}}"#,
+        r#"{"id":-1,"type":"event","event":{"a":{"light.a":{"s":"on"}}}}"#,
+    ] {
+        assert_eq!(parse(text), HaMessage::Other, "input: {text}");
+    }
+}
+
+#[test]
+fn unsubscribe_message_names_the_subscription() {
+    let msg: Value =
+        serde_json::from_str(&unsubscribe_message(9, 4)).expect("unsubscribe message is JSON");
+    assert_eq!(msg["id"], 9);
+    assert_eq!(msg["type"], "unsubscribe_events");
+    assert_eq!(msg["subscription"], 4);
+}
+
+#[test]
+fn assembler_passes_a_single_chunk_message() {
+    let mut asm = MessageAssembler::new();
+    assert_eq!(
+        asm.push(true, true, b"{}"),
+        Some(Assembled::Message(b"{}".to_vec()))
+    );
+}
+
+#[test]
+fn assembler_joins_chunks() {
+    let mut asm = MessageAssembler::new();
+    assert_eq!(asm.push(true, false, b"ab"), None);
+    assert_eq!(asm.push(false, false, b"cd"), None);
+    assert_eq!(
+        asm.push(false, true, b"e"),
+        Some(Assembled::Message(b"abcde".to_vec()))
+    );
+}
+
+#[test]
+fn assembler_accepts_exactly_the_cap() {
+    let mut asm = MessageAssembler::new();
+    let half = vec![b'x'; MAX_WS_MESSAGE / 2];
+    assert_eq!(asm.push(true, false, &half), None);
+    match asm.push(false, true, &half) {
+        Some(Assembled::Message(msg)) => assert_eq!(msg.len(), MAX_WS_MESSAGE),
+        other => panic!("expected the whole message, got {other:?}"),
+    }
+}
+
+#[test]
+fn assembler_drops_a_message_one_byte_over_the_cap() {
+    let mut asm = MessageAssembler::new();
+    let half = vec![b'x'; MAX_WS_MESSAGE / 2];
+    assert_eq!(asm.push(true, false, &half), None);
+    assert_eq!(asm.push(false, false, &half), None);
+    assert_eq!(
+        asm.push(false, true, b"y"),
+        Some(Assembled::TooLarge {
+            len: MAX_WS_MESSAGE + 1
+        })
+    );
+    // The next message is assembled normally again.
+    assert_eq!(
+        asm.push(true, true, b"ok"),
+        Some(Assembled::Message(b"ok".to_vec()))
+    );
+}
+
+#[test]
+fn assembler_counts_a_dropped_message_to_its_end() {
+    let mut asm = MessageAssembler::new();
+    let big = vec![b'x'; MAX_WS_MESSAGE + 10];
+    assert_eq!(asm.push(true, false, &big), None);
+    assert_eq!(asm.push(false, false, &[b'x'; 5]), None);
+    assert_eq!(
+        asm.push(false, true, &[b'x'; 5]),
+        Some(Assembled::TooLarge {
+            len: MAX_WS_MESSAGE + 20
+        })
+    );
+}
+
+#[test]
+fn assembler_ignores_continuation_without_start() {
+    let mut asm = MessageAssembler::new();
+    assert_eq!(asm.push(false, true, b"tail"), None);
+    assert_eq!(asm.push(false, false, b"mid"), None);
+}
+
+#[test]
+fn assembler_new_first_chunk_discards_unfinished_message() {
+    let mut asm = MessageAssembler::new();
+    assert_eq!(asm.push(true, false, b"stale"), None);
+    assert_eq!(
+        asm.push(true, true, b"fresh"),
+        Some(Assembled::Message(b"fresh".to_vec()))
+    );
+}
+
+#[test]
+fn assembler_reset_forgets_unfinished_message() {
+    let mut asm = MessageAssembler::new();
+    assert_eq!(asm.push(true, false, b"half"), None);
+    asm.reset();
+    assert_eq!(asm.push(false, true, b"rest"), None);
 }

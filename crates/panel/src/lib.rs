@@ -7,5 +7,6 @@ pub mod fetch;
 pub mod ha;
 pub mod hw;
 pub mod input;
+pub mod net;
 pub mod ota;
 pub mod state;

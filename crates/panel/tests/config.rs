@@ -5,8 +5,8 @@ use std::fmt::{Debug, Display};
 
 use deckd_core::schema::{ActionConfig, AppConfig};
 use deckd_panel_logic::config::{
-    check_panel_config, referenced_entities, resolve_http, HaOrigin, HaToken, PanelError,
-    ResolvedRequest, MAX_CONFIG_BYTES,
+    check_panel_config, referenced_entities, resolve_http, HaOrigin, HaToken, HttpMethod,
+    PanelError, ResolvedRequest, MAX_CONFIG_BYTES,
 };
 
 const HA_URL: &str = "http://10.0.9.11:8123";
@@ -540,4 +540,71 @@ fn crlf_in_header_rejected() {
         ),
         Err(PanelError::RequestControlChar)
     ));
+}
+
+#[test]
+fn http_method_maps_the_four_methods_in_any_case() {
+    for (text, method) in [
+        ("GET", HttpMethod::Get),
+        ("get", HttpMethod::Get),
+        ("Post", HttpMethod::Post),
+        ("pUT", HttpMethod::Put),
+        ("delete", HttpMethod::Delete),
+    ] {
+        assert_eq!(HttpMethod::parse(text), Some(method), "method {text}");
+        assert!(method.as_str().eq_ignore_ascii_case(text));
+    }
+}
+
+#[test]
+fn http_method_refuses_everything_else() {
+    for text in [
+        "", "HEAD", "PATCH", "OPTIONS", "CONNECT", "TRACE", " GET", "GET ", "GET\r\n", "GE T",
+        "GETX", "\0GET",
+    ] {
+        assert_eq!(HttpMethod::parse(text), None, "method {text:?}");
+    }
+}
+
+#[test]
+fn websocket_url_follows_the_origin() {
+    assert_eq!(
+        origin().websocket_url(),
+        "ws://10.0.9.11:8123/api/websocket"
+    );
+    let tls = HaOrigin::parse("https://ha.example:8443/some/path").expect("parses");
+    assert_eq!(tls.websocket_url(), "wss://ha.example:8443/api/websocket");
+    let default_port = HaOrigin::parse("http://ha.local").expect("parses");
+    assert_eq!(
+        default_port.websocket_url(),
+        "ws://ha.local:80/api/websocket"
+    );
+}
+
+#[test]
+fn request_drops_config_content_length() {
+    let req = resolve_http(
+        &http(
+            "http://10.0.9.11:8123/api/services/switch/toggle",
+            &[
+                ("content-LENGTH", "999"),
+                ("Content-Type", "application/json"),
+            ],
+            Some(r#"{"entity_id":"switch.x"}"#),
+        ),
+        &origin(),
+        &token(),
+    )
+    .expect("resolves");
+    let names: Vec<&str> = req.headers_without_length().map(|(n, _)| n).collect();
+    assert_eq!(names, vec!["Content-Type"]);
+    assert_eq!(req.content_length(), r#"{"entity_id":"switch.x"}"#.len());
+
+    let no_body = resolve_http(
+        &http("http://10.0.9.11:8123/x", &[], None),
+        &origin(),
+        &token(),
+    )
+    .expect("resolves");
+    assert_eq!(no_body.content_length(), 0);
 }

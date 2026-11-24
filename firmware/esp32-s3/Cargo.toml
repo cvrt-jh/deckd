@@ -38,9 +38,17 @@ deckd-panel-logic = { path = "../../crates/panel" }
 static_assertions = "1"
 # Same version and features as deckd-core's, for the error banner pixmap.
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+# Wipes the WebSocket auth message (it holds the HA token) after sending.
+zeroize = "1"
 
 [build-dependencies]
 embuild = "0.33"
+
+# The WebSocket client is a managed component in ESP-IDF 5; esp-idf-svc
+# compiles `ws::client` only when it is enabled. The component manager pins
+# the resolved version in `components_esp32s3.lock`.
+[[package.metadata.esp-idf-sys.extra_components]]
+remote_component = { name = "espressif/esp_websocket_client", version = "1.*" }
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

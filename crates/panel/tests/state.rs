@@ -1,8 +1,9 @@
 //! State cache with optimistic hold (threat model A10).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
-use deckd_panel_logic::state::{StateCache, HOLD_MS};
+use deckd_core::config::parse;
+use deckd_panel_logic::state::{is_toggle_entity, key_inputs, StateCache, HOLD_MS};
 
 const E: &str = "light.kneipe";
 
@@ -190,4 +191,79 @@ fn set_referenced_drops_unreferenced_states() {
     assert!(c.apply("sensor.new", Some("21.5"), 10));
     assert!(c.tick(HOLD_MS));
     assert_eq!(visible(&c, "switch.videobar"), Some("off"));
+}
+
+#[test]
+fn toggle_domains_only() {
+    for id in [
+        "switch.server",
+        "light.kneipe",
+        "input_boolean.guest",
+        "fan.desk",
+    ] {
+        assert!(is_toggle_entity(id), "{id}");
+    }
+    for id in [
+        "sensor.keller_temperature",
+        "binary_sensor.door",
+        "cover.blind",
+        "climate.office",
+        "media_player.sonos",
+        "lock.front",
+        "button.kneipe_unlock",
+        "switch",
+        "switch.",
+        "",
+        "switchx.a",
+        "xswitch.a",
+        "Switch.a",
+    ] {
+        assert!(!is_toggle_entity(id), "{id}");
+    }
+}
+
+#[test]
+fn key_inputs_follow_every_entity_the_key_shows() {
+    let cfg = parse(
+        r#"
+[deckd]
+layout = "4x4"
+
+[pages.home]
+name = "Home"
+[[pages.home.buttons]]
+key = 0
+label = "{value}"
+state_entity = "switch.a"
+label_entity = "sensor.t"
+count_entities = ["light.x", "light.y"]
+
+[[pages.home.buttons]]
+key = 1
+label = "Static"
+"#,
+    )
+    .expect("config parses");
+    let buttons = &cfg.pages["home"].buttons;
+    let (stateful, plain) = (&buttons[0], &buttons[1]);
+
+    let mut states: HashMap<String, String> = HashMap::new();
+    let before = key_inputs(stateful, &states);
+    assert_eq!(before, vec![None, None, None, None]);
+
+    for (id, value) in [
+        ("switch.a", "on"),
+        ("sensor.t", "21.5"),
+        ("light.x", "on"),
+        ("light.y", "off"),
+    ] {
+        let prev = key_inputs(stateful, &states);
+        states.insert(id.to_string(), value.to_string());
+        assert_ne!(key_inputs(stateful, &states), prev, "{id} changes the key");
+    }
+    // An entity the key does not show leaves it alone.
+    let prev = key_inputs(stateful, &states);
+    states.insert("switch.other".to_string(), "on".to_string());
+    assert_eq!(key_inputs(stateful, &states), prev);
+    assert_eq!(key_inputs(plain, &states), Vec::<Option<String>>::new());
 }

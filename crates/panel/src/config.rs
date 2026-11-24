@@ -193,6 +193,55 @@ impl HaOrigin {
     fn matches_url(&self, url: &Url) -> bool {
         Self::from_url(url).as_ref() == Some(self)
     }
+
+    /// HA's WebSocket API on this origin: `ws://host:port/api/websocket`
+    /// (`wss` for an `https` origin).
+    #[must_use]
+    pub fn websocket_url(&self) -> String {
+        let scheme = if self.scheme == "https" { "wss" } else { "ws" };
+        format!("{scheme}://{}:{}/api/websocket", self.host, self.port)
+    }
+}
+
+/// The HTTP methods an action may use; the firmware's HTTP client gets one
+/// of these or no request at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpMethod {
+    /// `GET`
+    Get,
+    /// `POST`
+    Post,
+    /// `PUT`
+    Put,
+    /// `DELETE`
+    Delete,
+}
+
+impl HttpMethod {
+    /// Map a method name from the config, ignoring ASCII case. Every other
+    /// method (and any text with spaces or control characters) is `None`.
+    #[must_use]
+    pub fn parse(method: &str) -> Option<Self> {
+        [
+            ("GET", Self::Get),
+            ("POST", Self::Post),
+            ("PUT", Self::Put),
+            ("DELETE", Self::Delete),
+        ]
+        .into_iter()
+        .find_map(|(name, m)| method.eq_ignore_ascii_case(name).then_some(m))
+    }
+
+    /// The method name as sent.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Delete => "DELETE",
+        }
+    }
 }
 
 /// The HA long-lived access token. Deliberately has no `Debug`, `Display`,
@@ -226,6 +275,24 @@ pub struct ResolvedRequest {
     pub headers: Vec<(String, String)>,
     /// Request body.
     pub body: Option<String>,
+}
+
+impl ResolvedRequest {
+    /// The config's headers minus any `Content-Length` (any case): the
+    /// firmware sends its own, [`ResolvedRequest::content_length`], so a
+    /// config value cannot desync the body framing.
+    pub fn headers_without_length(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.headers
+            .iter()
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("content-length"))
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+    }
+
+    /// Length of the body in bytes, 0 without one.
+    #[must_use]
+    pub fn content_length(&self) -> usize {
+        self.body.as_ref().map_or(0, String::len)
+    }
 }
 
 /// Check a fetched config before it replaces the cached one.

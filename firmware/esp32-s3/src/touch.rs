@@ -7,6 +7,8 @@
 //! The GT911 reset line is driven by the board's IO expander and is pulsed in
 //! `display::Display::new`, so the controller is ready once the display is up.
 
+use std::time::{Duration, Instant};
+
 use anyhow::{Context as _, Result};
 use deckd_core::layout::Size;
 use deckd_panel_logic::hw::to_screen;
@@ -38,6 +40,9 @@ const MAX_POINTS: u8 = 5;
 /// `CONFIG_FREERTOS_HZ=1000`).
 const I2C_TIMEOUT_TICKS: u32 = 50;
 
+/// Shortest time between two logged I2C errors (the poll runs every 20 ms).
+const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
 /// GT911 touch controller.
 pub struct Touch {
     bus: SharedI2c,
@@ -46,6 +51,10 @@ pub struct Touch {
     /// Last reported point. The GT911 only flags fresh data once per scan,
     /// so between scans the finger state stays what it last was.
     last: Option<(u16, u16)>,
+    /// When an I2C error was last logged.
+    last_error_log: Option<Instant>,
+    /// Errors since then that were not logged.
+    suppressed: u32,
 }
 
 impl Touch {
@@ -63,6 +72,8 @@ impl Touch {
             addr,
             screen,
             last: None,
+            last_error_log: None,
+            suppressed: 0,
         };
         let mut id = [0u8; 4];
         touch
@@ -73,6 +84,27 @@ impl Touch {
             String::from_utf8_lossy(&id)
         );
         Ok(touch)
+    }
+
+    /// [`Touch::poll`] for the UI loop: an I2C error counts as no touch and
+    /// is logged at most once per 30 s, with the number left out since.
+    pub fn poll_logged(&mut self) -> Option<(u16, u16)> {
+        match self.poll() {
+            Ok(point) => point,
+            Err(err) => {
+                let due = self
+                    .last_error_log
+                    .is_none_or(|at| at.elapsed() >= ERROR_LOG_INTERVAL);
+                if due {
+                    log::warn!("{err:#} ({} more not logged)", self.suppressed);
+                    self.last_error_log = Some(Instant::now());
+                    self.suppressed = 0;
+                } else {
+                    self.suppressed = self.suppressed.saturating_add(1);
+                }
+                None
+            }
+        }
     }
 
     /// Current touch point in screen coordinates, `None` while nothing

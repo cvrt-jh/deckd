@@ -42,8 +42,15 @@ pub enum HaMessage {
     },
     /// A `subscribe_entities` event, referenced ids only, each id once:
     /// `(entity_id, Some(state))` for an added or changed state,
-    /// `(entity_id, None)` for a removed entity.
-    Entities(Vec<(String, Option<String>)>),
+    /// `(entity_id, None)` for a removed entity. An event without a numeric
+    /// `id` is [`HaMessage::Other`].
+    Entities {
+        /// Id of the subscription the event belongs to; the firmware applies
+        /// only events of its current subscription.
+        id: u32,
+        /// The updates.
+        entities: Vec<(String, Option<String>)>,
+    },
     /// Anything else, including oversized and malformed input.
     Other,
 }
@@ -67,6 +74,96 @@ pub fn subscribe_message(id: u32, entities: &BTreeSet<String>) -> String {
     format!(r#"{{"id":{id},"type":"subscribe_entities","entity_ids":{ids}}}"#)
 }
 
+/// The `unsubscribe_events` command that ends subscription `subscription`.
+#[must_use]
+pub fn unsubscribe_message(id: u32, subscription: u32) -> String {
+    format!(r#"{{"id":{id},"type":"unsubscribe_events","subscription":{subscription}}}"#)
+}
+
+/// A text message put back together from the chunks the WebSocket client
+/// delivers, or the size of one that was dropped for exceeding
+/// [`MAX_WS_MESSAGE`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Assembled {
+    /// The whole message, at most [`MAX_WS_MESSAGE`] bytes.
+    Message(Vec<u8>),
+    /// The message was longer than [`MAX_WS_MESSAGE`]; its bytes were
+    /// discarded as they arrived. `len` is its full length.
+    TooLarge {
+        /// Length of the dropped message in bytes.
+        len: usize,
+    },
+}
+
+/// Reassembles chunked WebSocket messages with a hard cap (threat model
+/// A10): it never holds more than [`MAX_WS_MESSAGE`] bytes, a longer message
+/// is counted and dropped.
+#[derive(Debug, Default)]
+pub struct MessageAssembler {
+    buf: Vec<u8>,
+    state: Assembling,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Assembling {
+    /// Between messages.
+    #[default]
+    Idle,
+    /// Collecting a message that still fits the cap.
+    Collecting,
+    /// Skipping a message over the cap; holds its length so far.
+    Dropping(usize),
+}
+
+impl MessageAssembler {
+    /// An empty assembler.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed one chunk. `first` starts a new message (dropping any unfinished
+    /// one), `last` ends it. A chunk without a started message is ignored.
+    /// Returns the result once the last chunk arrived.
+    pub fn push(&mut self, first: bool, last: bool, data: &[u8]) -> Option<Assembled> {
+        if first {
+            self.buf.clear();
+            self.state = Assembling::Collecting;
+        }
+        self.state = match self.state {
+            Assembling::Idle => return None,
+            Assembling::Collecting => {
+                let len = self.buf.len().saturating_add(data.len());
+                if len > MAX_WS_MESSAGE {
+                    // Free the partial message, keep only its length.
+                    self.buf = Vec::new();
+                    Assembling::Dropping(len)
+                } else {
+                    self.buf.extend_from_slice(data);
+                    Assembling::Collecting
+                }
+            }
+            Assembling::Dropping(len) => Assembling::Dropping(len.saturating_add(data.len())),
+        };
+        if !last {
+            return None;
+        }
+        let done = match self.state {
+            Assembling::Idle => None,
+            Assembling::Collecting => Some(Assembled::Message(std::mem::take(&mut self.buf))),
+            Assembling::Dropping(len) => Some(Assembled::TooLarge { len }),
+        };
+        self.state = Assembling::Idle;
+        done
+    }
+
+    /// Forget an unfinished message (the connection dropped).
+    pub fn reset(&mut self) {
+        self.buf = Vec::new();
+        self.state = Assembling::Idle;
+    }
+}
+
 /// Parse one WebSocket text message from HA.
 ///
 /// Input longer than [`MAX_WS_MESSAGE`] bytes is not parsed and yields
@@ -85,10 +182,18 @@ pub fn parse(text: &str, referenced: &BTreeSet<String>) -> HaMessage {
         Some("auth_ok") => HaMessage::AuthOk,
         Some("auth_invalid") => HaMessage::AuthInvalid,
         Some("result") => parse_result(envelope.id, envelope.success),
-        Some("event") => envelope
-            .event
-            .and_then(|event| parse_event(event.get(), referenced))
-            .map_or(HaMessage::Other, HaMessage::Entities),
+        Some("event") => {
+            let Some(id) = envelope.id.and_then(parse_id) else {
+                return HaMessage::Other;
+            };
+            envelope
+                .event
+                .and_then(|event| parse_event(event.get(), referenced))
+                .map_or(HaMessage::Other, |entities| HaMessage::Entities {
+                    id,
+                    entities,
+                })
+        }
         _ => HaMessage::Other,
     }
 }
@@ -147,8 +252,12 @@ struct ChangeEntry<'a> {
     plus: StateEntry<'a>,
 }
 
+fn parse_id(raw: &RawValue) -> Option<u32> {
+    serde_json::from_str::<u32>(raw.get()).ok()
+}
+
 fn parse_result(id: Option<&RawValue>, success: Option<&RawValue>) -> HaMessage {
-    let id = id.and_then(|raw| serde_json::from_str::<u32>(raw.get()).ok());
+    let id = id.and_then(parse_id);
     let success = success.and_then(|raw| serde_json::from_str::<bool>(raw.get()).ok());
     match (id, success) {
         (Some(id), Some(success)) => HaMessage::Result { id, success },

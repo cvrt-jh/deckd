@@ -45,37 +45,41 @@ fn allocated_while_parsing(text: &str, referenced: &BTreeSet<String>) -> (HaMess
 #[test]
 fn parse_memory_bounded() {
     let none = BTreeSet::new();
+    let empty = || HaMessage::Entities {
+        id: 1,
+        entities: Vec::new(),
+    };
 
     // Many empty removed ids (the review reproducer, about 32_765 bytes).
     let removed = build(
-        r#"{"type":"event","event":{"r":["#,
+        r#"{"id":1,"type":"event","event":{"r":["#,
         |_| "\"\"".to_string(),
         "]}}",
     );
     assert!(removed.len() > 32_700);
     let (msg, bytes) = allocated_while_parsing(&removed, &none);
-    assert_eq!(msg, HaMessage::Entities(Vec::new()));
+    assert_eq!(msg, empty());
     assert!(bytes < LIMIT, "removed ids: {bytes} bytes allocated");
 
     // Many unreferenced added ids with attributes.
     let added = build(
-        r#"{"type":"event","event":{"a":{"#,
+        r#"{"id":1,"type":"event","event":{"a":{"#,
         |i| format!(r#""l.{i}":{{"s":"on","a":{{"b":[1,2]}}}}"#),
         "}}}",
     );
     assert!(added.len() > 32_000);
     let (msg, bytes) = allocated_while_parsing(&added, &none);
-    assert_eq!(msg, HaMessage::Entities(Vec::new()));
+    assert_eq!(msg, empty());
     assert!(bytes < LIMIT, "added ids: {bytes} bytes allocated");
 
     // Many unreferenced changed ids.
     let changed = build(
-        r#"{"type":"event","event":{"c":{"#,
+        r#"{"id":1,"type":"event","event":{"c":{"#,
         |i| format!(r#""l.{i}":{{"+":{{"s":"off"}}}}"#),
         "}}}",
     );
     let (msg, bytes) = allocated_while_parsing(&changed, &none);
-    assert_eq!(msg, HaMessage::Entities(Vec::new()));
+    assert_eq!(msg, empty());
     assert!(bytes < LIMIT, "changed ids: {bytes} bytes allocated");
 
     // Known-answer control: the counter does see allocations.
