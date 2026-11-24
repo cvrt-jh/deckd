@@ -8,7 +8,7 @@ CONFIG_PTHREAD_TASK_STACK_SIZE_DEFAULT=4096
 CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 
-# Partition table: partitions.csv (nvs, otadata, ota_0, ota_1) is written by
+# Partition table: partitions.csv (nvs, otadata, ota_0, ota_1, panelcfg) is written by
 # `espflash flash --partition-table partitions.csv` at the default offset
 # 0x8000; bootloader and app read it from flash at runtime. It is not set
 # here: ESP-IDF resolves CONFIG_PARTITION_TABLE_CUSTOM_FILENAME relative to
@@ -24,3 +24,9 @@ CONFIG_SPIRAM_RODATA=y
 CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 CONFIG_FREERTOS_HZ=1000
+
+# Logging pinned to INFO, also as the compiled-in maximum (threat model A5):
+# esp_http_client, the WebSocket client and httpd log request and response
+# headers (Authorization: Bearer <token>) at DEBUG and VERBOSE.
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+CONFIG_LOG_MAXIMUM_LEVEL_INFO=y
