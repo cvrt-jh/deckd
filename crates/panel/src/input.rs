@@ -10,6 +10,10 @@ pub const LONG_PRESS_MS: u64 = 3000;
 pub const IDLE_DIM_MS: u64 = 60_000;
 /// Backlight percentage while dimmed.
 pub const DIM_PCT: u8 = 10;
+/// Time without touch after which the backlight turns fully off (standby).
+pub const IDLE_OFF_MS: u64 = 300_000;
+/// Backlight percentage in standby.
+pub const OFF_PCT: u8 = 0;
 
 const SCREEN: Size = Size { w: 480, h: 480 };
 
@@ -91,7 +95,7 @@ fn held(press: &Press, now_ms: u64) -> u64 {
 /// What the firmware must do with a touch sample's press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TouchOutcome {
-    /// The panel was dimmed: this touch only wakes it. The firmware must
+    /// The panel was dimmed or off: this touch only wakes it. The firmware must
     /// ignore every gesture of the press that began with `Wake`, including its
     /// release.
     Wake,
@@ -99,7 +103,8 @@ pub enum TouchOutcome {
     Pass,
 }
 
-/// Idle timer that dims the backlight after [`IDLE_DIM_MS`] without touch.
+/// Idle timer: dims the backlight after [`IDLE_DIM_MS`] without touch and
+/// turns it off after [`IDLE_OFF_MS`].
 pub struct Idle {
     last_touch_ms: u64,
 }
@@ -112,13 +117,13 @@ impl Idle {
         }
     }
 
-    fn dimmed(&self, now_ms: u64) -> bool {
-        now_ms.saturating_sub(self.last_touch_ms) >= IDLE_DIM_MS
+    fn idle_ms(&self, now_ms: u64) -> u64 {
+        now_ms.saturating_sub(self.last_touch_ms)
     }
 
-    /// Register a touch and report whether it only woke a dimmed panel.
+    /// Register a touch and report whether it only woke a dimmed or off panel.
     pub fn on_touch(&mut self, now_ms: u64) -> TouchOutcome {
-        let outcome = if self.dimmed(now_ms) {
+        let outcome = if self.idle_ms(now_ms) >= IDLE_DIM_MS {
             TouchOutcome::Wake
         } else {
             TouchOutcome::Pass
@@ -128,10 +133,13 @@ impl Idle {
     }
 
     /// Backlight percentage to show now: `full` while active, [`DIM_PCT`]
-    /// after the idle timeout.
+    /// after [`IDLE_DIM_MS`], [`OFF_PCT`] after [`IDLE_OFF_MS`].
     #[must_use]
     pub fn brightness(&self, now_ms: u64, full: u8) -> u8 {
-        if self.dimmed(now_ms) {
+        let idle = self.idle_ms(now_ms);
+        if idle >= IDLE_OFF_MS {
+            OFF_PCT
+        } else if idle >= IDLE_DIM_MS {
             DIM_PCT
         } else {
             full

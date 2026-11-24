@@ -311,7 +311,7 @@ All subsystems communicate via a **broadcast channel** (`DeckEvent` enum). Lock-
 
 ## ESP32 panel (experimental)
 
-`firmware/esp32-s3/` holds firmware for a standalone touch panel, the Waveshare ESP32-S3-Touch-LCD-4 (480x480, 4x4 keys). It renders keys with the same `deckd-core` as the daemon and joins Wi-Fi from NVS. It fetches its config from Home Assistant's `/local/` folder (cached in flash), follows entity states over HA's WebSocket API, runs http actions, navigates pages and dims when idle; OTA updates are not built yet. Toolchain, build, flash and provisioning: [firmware/esp32-s3/README.md](firmware/esp32-s3/README.md).
+`firmware/esp32-s3/` holds firmware for a standalone touch panel, the Waveshare ESP32-S3-Touch-LCD-4 (480x480, 4x4 keys). It renders keys with the same `deckd-core` as the daemon and joins Wi-Fi from NVS. It fetches its config from Home Assistant's `/local/` folder (cached in flash), follows entity states over HA's WebSocket API, runs http actions, navigates pages and dims (then turns the backlight off) when idle; OTA updates are not built yet. Toolchain, build, flash and provisioning: [firmware/esp32-s3/README.md](firmware/esp32-s3/README.md).
 
 ## License
 

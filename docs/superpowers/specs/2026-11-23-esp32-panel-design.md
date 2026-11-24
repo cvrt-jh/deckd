@@ -130,7 +130,7 @@ after the move; new core tests cover the 4x4 layout and the env lookup.
 - **Touch:** tap = `on_press`. Debounce; ignore touches that land between keys.
 - **OTA:** ESP-IDF OTA with two app partitions; the firmware image is pushed from
   the Mac (mechanism is the builder's call). First flash over USB-C (`espflash`).
-- **Screen:** brightness from `[deckd] brightness`; dim/off after an idle timeout
+- **Screen:** brightness from `[deckd] brightness`; dim to 10 % after 60 s without touch, backlight off after 5 min; the first touch on a dimmed or off panel only wakes it
   (builder's call on default) and wake on touch.
 
 ### Docs and repo hygiene

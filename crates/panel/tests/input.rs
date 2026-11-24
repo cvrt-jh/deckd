@@ -1,5 +1,6 @@
 use deckd_panel_logic::input::{
-    Gesture, Idle, PressTracker, TouchOutcome, DIM_PCT, IDLE_DIM_MS, LONG_PRESS_MS,
+    Gesture, Idle, PressTracker, TouchOutcome, DIM_PCT, IDLE_DIM_MS, IDLE_OFF_MS, LONG_PRESS_MS,
+    OFF_PCT,
 };
 
 // Key 0 centre and key 1 centre on the 480x480 4x4 grid; (1, 1) is a gap.
@@ -111,4 +112,48 @@ fn brightness_dims_after_60s() {
     assert_eq!(i.brightness(IDLE_DIM_MS, 80), DIM_PCT);
     i.on_touch(IDLE_DIM_MS);
     assert_eq!(i.brightness(IDLE_DIM_MS + 1, 80), 80);
+}
+
+#[test]
+fn constants_match_the_spec() {
+    assert_eq!(IDLE_DIM_MS, 60_000);
+    assert_eq!(DIM_PCT, 10);
+    assert_eq!(IDLE_OFF_MS, 300_000);
+    assert_eq!(OFF_PCT, 0);
+}
+
+#[test]
+fn brightness_steps_full_dim_off() {
+    let i = Idle::new(0);
+    assert_eq!(i.brightness(0, 80), 80);
+    assert_eq!(i.brightness(59_999, 80), 80);
+    assert_eq!(i.brightness(60_000, 80), 10);
+    assert_eq!(i.brightness(299_999, 80), 10);
+    assert_eq!(i.brightness(300_000, 80), 0);
+    assert_eq!(i.brightness(10_000_000, 80), 0);
+}
+
+#[test]
+fn touch_on_dimmed_panel_only_wakes() {
+    let mut i = Idle::new(0);
+    assert_eq!(i.on_touch(299_999), TouchOutcome::Wake);
+    assert_eq!(i.brightness(299_999, 80), 80);
+}
+
+#[test]
+fn touch_on_off_panel_only_wakes() {
+    let mut i = Idle::new(0);
+    assert_eq!(i.on_touch(300_000), TouchOutcome::Wake);
+    assert_eq!(i.brightness(300_000, 80), 80);
+    let mut j = Idle::new(0);
+    assert_eq!(j.on_touch(10_000_000), TouchOutcome::Wake);
+    assert_eq!(j.brightness(10_000_000, 80), 80);
+    assert_eq!(j.on_touch(10_000_020), TouchOutcome::Pass);
+}
+
+#[test]
+fn clock_before_last_touch_stays_full() {
+    let mut i = Idle::new(500_000);
+    assert_eq!(i.brightness(1, 80), 80);
+    assert_eq!(i.on_touch(1), TouchOutcome::Pass);
 }
