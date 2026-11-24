@@ -100,7 +100,11 @@ pub fn read_capped_to<E>(
     if content_length.is_some_and(|len| usize::try_from(len).map_or(true, |len| len > cap)) {
         return Err(CappedReadError::TooLarge);
     }
-    let mut body = Vec::new();
+    // One allocation of cap + 1 bytes, which the loop never outgrows: no
+    // doubling past it (on the panel a doubled 32 KiB buffer is a 64 KiB
+    // allocation the heap may not have). Caps above the config limit (tests
+    // only) start at that size and grow as usual.
+    let mut body = Vec::with_capacity(cap.min(MAX_CONFIG_BYTES).saturating_add(1));
     let mut chunk = [0u8; READ_CHUNK];
     loop {
         // Room up to one byte past the cap: that byte proves the body is
