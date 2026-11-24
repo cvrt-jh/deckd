@@ -26,6 +26,7 @@ mod config_store;
 mod display;
 mod fetch;
 mod ha_ws;
+mod heapwatch;
 mod ota;
 mod settings;
 mod stack;
@@ -54,9 +55,6 @@ use crate::ui::Ui;
 /// thread blocks when it is full, which in turn makes the WebSocket queue
 /// overflow and the session restart: memory stays bounded.
 const UI_QUEUE: usize = 32;
-/// Free heap (internal plus PSRAM) the firmware keeps after init, with
-/// both framebuffers (2 x 460,800 bytes) allocated.
-const MIN_FREE_HEAP: usize = 1024 * 1024;
 
 // The app descriptor carries CARGO_PKG_VERSION; OTA compares it with the
 // candidate image's (threat model A9).
@@ -78,7 +76,7 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    log_psram();
+    heapwatch::log_psram();
 
     let peripherals = Peripherals::take().context("take peripherals")?;
     let sysloop = EspSystemEventLoop::take().context("take system event loop")?;
@@ -137,7 +135,7 @@ fn run() -> Result<()> {
         store,
         settings.as_ref().ok().cloned(),
         ui_rx,
-    );
+    )?;
     match settings {
         Err(msg) => ui.show_permanent_banner(&msg),
         Ok(settings) => {
@@ -183,39 +181,6 @@ fn run() -> Result<()> {
             ui.connect(ha, actions);
         }
     }
-    log_heap_after_init();
+    heapwatch::check_after_init();
     ui.run()
-}
-
-/// Log the PSRAM the heap sees. The two 480x480 RGB framebuffers live there.
-fn log_psram() {
-    // SAFETY: plain query of the heap allocator.
-    let total = unsafe { sys::heap_caps_get_total_size(sys::MALLOC_CAP_SPIRAM) };
-    // SAFETY: as above.
-    let free = unsafe { sys::heap_caps_get_free_size(sys::MALLOC_CAP_SPIRAM) };
-    if total == 0 {
-        log::error!("psram: none found (heap_caps MALLOC_CAP_SPIRAM total 0)");
-    } else {
-        log::info!("psram: {total} bytes in heap, {free} free");
-    }
-}
-
-/// Log the free heap once everything is up; warn below [`MIN_FREE_HEAP`].
-fn log_heap_after_init() {
-    // SAFETY: plain queries of the heap allocator.
-    let (free, internal, psram, psram_block) = unsafe {
-        (
-            sys::heap_caps_get_free_size(sys::MALLOC_CAP_8BIT),
-            sys::heap_caps_get_free_size(sys::MALLOC_CAP_INTERNAL),
-            sys::heap_caps_get_free_size(sys::MALLOC_CAP_SPIRAM),
-            sys::heap_caps_get_largest_free_block(sys::MALLOC_CAP_SPIRAM),
-        )
-    };
-    log::info!(
-        "heap after init: {free} bytes free (internal {internal}, PSRAM {psram}), \
-         largest PSRAM block {psram_block}"
-    );
-    if free < MIN_FREE_HEAP {
-        log::warn!("heap after init: under {MIN_FREE_HEAP} bytes free");
-    }
 }

@@ -17,7 +17,13 @@ name = "deckd-panel"
 harness = false # no std test harness on the device
 
 [profile.release]
-opt-level = "s"
+# Smaller code is more heap: code and rodata are copied into PSRAM at boot
+# (CONFIG_SPIRAM_FETCH_INSTRUCTIONS/RODATA), in 64 KiB pages. Measured on
+# 0.2.2 (`.ext_ram.dummy`): "s" 7,208,928 B; "s" + fat LTO with one codegen
+# unit 7,012,320 B (-192 KiB); "z" + fat LTO 6,881,248 B (-320 KiB).
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
 
 [profile.dev]
 debug = true # symbols do not increase the flashed size
@@ -45,7 +51,8 @@ deckd-panel-logic = { path = "../../crates/panel" }
 # Compile-time check that Settings cannot be printed or cloned (A5); the
 # firmware has no test harness, so it is a regular dependency.
 static_assertions = "1"
-# Same version and features as deckd-core's, for the error banner pixmap.
+# Same version and features as deckd-core's, for the key pixmap and the
+# status dot.
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 # Wipes the WebSocket auth message (it holds the HA token) after sending.
 zeroize = "1"

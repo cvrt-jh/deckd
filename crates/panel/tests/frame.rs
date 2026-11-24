@@ -1,5 +1,8 @@
 use deckd_core::layout::{Layout, Rect, Size};
-use deckd_panel_logic::frame::{copy_rect, frame_pixels, write_rgba, Damage, FrameError};
+use deckd_panel_logic::frame::{
+    blend565, copy_rect, fill_rect, frame_pixels, write_rgba, Damage, FrameError,
+};
+use deckd_panel_logic::hw::rgb565;
 
 const SCREEN: Size = Size { w: 480, h: 480 };
 const SMALL: Size = Size { w: 6, h: 4 };
@@ -206,4 +209,47 @@ fn damage_take_leaves_it_empty() {
     let taken = damage.take();
     assert!(damage.is_empty());
     assert_eq!(taken.rects(), &[rect(1, 2, 3, 4)]);
+}
+
+#[test]
+fn fill_rect_fills_exactly_the_window() {
+    let mut frame = vec![0u16; frame_pixels(SMALL)];
+    fill_rect(&mut frame, SMALL, rect(1, 2, 4, 2), 0xABCD).expect("fits");
+    for (i, &px) in frame.iter().enumerate() {
+        let (x, y) = (i % 6, i / 6);
+        let inside = (1..5).contains(&x) && (2..4).contains(&y);
+        assert_eq!(px, if inside { 0xABCD } else { 0 }, "({x},{y})");
+    }
+}
+
+#[test]
+fn fill_rect_rejects_out_of_screen() {
+    let mut frame = vec![0u16; frame_pixels(SMALL)];
+    assert!(matches!(
+        fill_rect(&mut frame, SMALL, rect(0, 0, 6, 5), 1),
+        Err(FrameError::OutOfScreen { .. })
+    ));
+    assert!(frame.iter().all(|&px| px == 0));
+}
+
+#[test]
+fn blend565_ends_and_middle() {
+    let bg = rgb565(0x2A, 0x2A, 0x2A);
+    // Every RGB565 value survives alpha 0 unchanged.
+    for dst in [0u16, 0xFFFF, 0xF800, 0x07E0, 0x001F, bg, 0x1234, 0x8410] {
+        assert_eq!(blend565(dst, (255, 255, 255), 0), dst, "{dst:#06x}");
+    }
+    assert_eq!(
+        blend565(bg, (0xFF, 0xC1, 0x07), 255),
+        rgb565(0xFF, 0xC1, 0x07)
+    );
+    // Half white over black is mid grey.
+    assert_eq!(blend565(0, (255, 255, 255), 128), rgb565(128, 128, 128));
+}
+
+#[test]
+fn blend565_alpha_zero_is_identity_for_every_value() {
+    for dst in 0..=u16::MAX {
+        assert_eq!(blend565(dst, (1, 2, 3), 0), dst);
+    }
 }

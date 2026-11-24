@@ -112,6 +112,45 @@ pub fn write_rgba(
     Ok(())
 }
 
+/// Fill the window `rect` of `frame` with one RGB565 color.
+///
+/// # Errors
+/// [`FrameError`] if `frame` is not one frame of `screen` or `rect` leaves
+/// the screen. Nothing is written then.
+pub fn fill_rect(
+    frame: &mut [u16],
+    screen: Size,
+    rect: Rect,
+    color: u16,
+) -> Result<(), FrameError> {
+    check(frame.len(), screen, rect)?;
+    for (start, end) in rows(screen, rect) {
+        frame[start..end].fill(color);
+    }
+    Ok(())
+}
+
+/// Blend the RGB888 color `fg` at `alpha` (0-255) over the RGB565 pixel
+/// `dst`, in 8-bit channels (each 565 channel widened by bit replication),
+/// with the same rounding as `deckd-core`'s text blending; result in RGB565.
+#[must_use]
+pub fn blend565(dst: u16, fg: (u8, u8, u8), alpha: u8) -> u16 {
+    let widen = |value: u16, bits: u32| -> u8 {
+        let max = (1u16 << bits) - 1;
+        u8::try_from(value * 255 / max).unwrap_or(u8::MAX)
+    };
+    let r = widen(dst >> 11, 5);
+    let g = widen((dst >> 5) & 0x3F, 6);
+    let b = widen(dst & 0x1F, 5);
+    let inv = 255 - alpha;
+    // fg * a + bg * (255 - a) is at most 255 * 255, so the quotient fits u8.
+    let mix = |fg: u8, bg: u8| -> u8 {
+        let mixed = (u16::from(fg) * u16::from(alpha) + u16::from(bg) * u16::from(inv)) / 255;
+        u8::try_from(mixed).unwrap_or(u8::MAX)
+    };
+    rgb565(mix(fg.0, r), mix(fg.1, g), mix(fg.2, b))
+}
+
 /// Copy the window `rect` from `src` into the same window of `dst`.
 ///
 /// # Errors

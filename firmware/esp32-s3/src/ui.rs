@@ -16,11 +16,11 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result};
+use anyhow::{ensure, Context as _, Result};
 use deckd_core::layout::{Layout, Rect};
 use deckd_core::page::PageStack;
-use deckd_core::render::text::render_text;
-use deckd_core::render::{render_blank, render_button};
+use deckd_core::render::canvas::parse_hex_color;
+use deckd_core::render::{render_blank_into, render_button_into};
 use deckd_core::schema::{ActionConfig, AppConfig};
 use deckd_panel_logic::banner::{
     reloading_banner, result_banner, BannerSpec, BannerStyle, FetchOutcome, FetchSource,
@@ -36,6 +36,7 @@ use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
 use crate::actions::{Actions, Job};
 use crate::display::{Display, SCREEN};
 use crate::ha_ws::Command;
+use crate::heapwatch;
 use crate::settings::Settings;
 use crate::stack::StackWatch;
 use crate::touch::Touch;
@@ -138,20 +139,32 @@ pub struct Ui {
     /// The config was fetched after the first Wi-Fi connect.
     fetched: bool,
     boot: Instant,
+    /// Every key renders into this one pixmap (allocated once: the PSRAM
+    /// heap has no room for per-render allocations, see `heapwatch`).
+    key_pixmap: Pixmap,
 }
 
 impl Ui {
-    /// Load the cached config (when it still passes the check against the
-    /// HA URL in `settings`) and draw it.
+    /// Allocate the key pixmap, load the cached config (when it still
+    /// passes the check against the HA URL in `settings`) and draw it.
+    ///
+    /// # Errors
+    /// Fails if the layout has no key rect for the screen.
     pub fn new(
         display: Display,
         touch: Option<Touch>,
         store: Option<EspCustomNvsPartition>,
         settings: Option<Arc<Settings>>,
         events: Receiver<UiEvent>,
-    ) -> Self {
+    ) -> Result<Self> {
         let boot = Instant::now();
+        let key = LAYOUT
+            .key_rect(0, SCREEN)
+            .context("ui: no key rect for the screen")?;
+        let key_pixmap =
+            Pixmap::new(u32::from(key.w), u32::from(key.h)).context("ui: key pixmap size")?;
         let mut ui = Self {
+            key_pixmap,
             display,
             touch,
             store,
@@ -175,7 +188,7 @@ impl Ui {
         };
         ui.load_cached();
         ui.sync_keys();
-        ui
+        Ok(ui)
     }
 
     /// Entities the current config references (for the HA thread's first
@@ -341,9 +354,14 @@ impl Ui {
             return;
         }
         log::info!("ui: long press, reloading the config");
+        let window = heapwatch::Window::start();
         // The fetch blocks for up to 10 s: say so first.
         self.show_banner(&reloading_banner());
         self.refresh(FetchSource::LongPress);
+        // The page redraw belongs to the reload too (the loop would do it
+        // on its next turn).
+        self.sync_keys();
+        window.finish("reload");
     }
 
     fn update_backlight(&mut self, now: u64) {
@@ -577,25 +595,34 @@ impl Ui {
         let rect = LAYOUT
             .key_rect(key, SCREEN)
             .with_context(|| format!("no rect for key {key}"))?;
-        // Keys render at their on-screen size (120 px cell minus the gap).
-        let key_px = u32::from(rect.w);
+        // Keys render at their on-screen size (120 px cell minus the gap),
+        // all into the one preallocated pixmap.
+        let pixmap = &mut self.key_pixmap;
+        ensure!(
+            (pixmap.width(), pixmap.height()) == (u32::from(rect.w), u32::from(rect.h)),
+            "key {key} is {}x{}, the key pixmap {}x{}",
+            rect.w,
+            rect.h,
+            pixmap.width(),
+            pixmap.height()
+        );
         let button = self
             .config
             .as_ref()
             .and_then(|config| self.pages.button_for_key(config, key));
-        let mut pixmap = match (self.config.as_ref(), button) {
-            (Some(config), Some(button)) => render_button(
+        match (self.config.as_ref(), button) {
+            (Some(config), Some(button)) => render_button_into(
+                pixmap,
                 button,
                 &config.deckd.defaults,
                 self.states.states(),
-                key_px,
                 None,
-            ),
-            _ => render_blank(key_px),
+            )
+            .context("render")?,
+            _ => render_blank_into(pixmap),
         }
-        .context("render")?;
         if let Some(connected) = dot {
-            paint_dot(&mut pixmap, rect, connected)?;
+            paint_dot(pixmap, rect, connected)?;
         }
         self.display.draw_key(rect, pixmap.data()).context("draw")
     }
@@ -622,7 +649,7 @@ fn paint_dot(pixmap: &mut Pixmap, rect: Rect, connected: bool) -> Result<()> {
 }
 
 /// A bar over the whole top key row (colored per style) with the text
-/// wrapped in it.
+/// wrapped in it, drawn straight into the framebuffer (no pixmap).
 fn draw_banner(display: &mut Display, spec: &BannerSpec) -> Result<()> {
     let rect = Rect {
         x: 0,
@@ -630,19 +657,19 @@ fn draw_banner(display: &mut Display, spec: &BannerSpec) -> Result<()> {
         w: SCREEN.w,
         h: SCREEN.h / GRID_ROWS,
     };
-    let mut pixmap =
-        Pixmap::new(u32::from(rect.w), u32::from(rect.h)).context("banner: allocate pixmap")?;
-    let (r, g, b) = spec.style.background();
-    pixmap.fill(Color::from_rgba8(r, g, b, 0xFF));
+    let fg = parse_hex_color(spec.style.text_color())
+        .context("banner: text color")?
+        .to_color_u8();
     let lines = wrap_text(&spec.text, BANNER_CHARS, BANNER_LINES).join("\n");
-    render_text(
-        &mut pixmap,
-        &lines,
-        spec.style.text_color(),
-        BANNER_FONT_SIZE,
-        BANNER_FONT,
-    )
-    .context("banner: render text")?;
-    display.draw_key(rect, pixmap.data())?;
+    display
+        .draw_text(
+            rect,
+            spec.style.background(),
+            (fg.red(), fg.green(), fg.blue()),
+            &lines,
+            BANNER_FONT_SIZE,
+            BANNER_FONT,
+        )
+        .context("banner")?;
     display.present()
 }

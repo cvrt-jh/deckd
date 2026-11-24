@@ -38,7 +38,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context as _, Result};
 use deckd_core::layout::{Rect, Size};
-use deckd_panel_logic::frame::{copy_rect, frame_pixels, write_rgba, Damage};
+use deckd_core::render::text::render_text_coverage;
+use deckd_panel_logic::frame::{blend565, copy_rect, fill_rect, frame_pixels, write_rgba, Damage};
+use deckd_panel_logic::hw::rgb565;
 use esp_idf_svc::hal::delay::{Ets, FreeRtos};
 use esp_idf_svc::hal::gpio::{Output, OutputPin, PinDriver};
 use esp_idf_svc::sys;
@@ -419,6 +421,48 @@ impl Display {
         self.settle()?;
         let (_, back) = self.frames();
         write_rgba(back, SCREEN, rect, rgba).context("display: draw")?;
+        self.staged.push(rect);
+        Ok(())
+    }
+
+    /// Draw a text box (the banner) into the back buffer: `rect` filled
+    /// with `bg`, `text` (lines split at `\n`) centered in `fg`, blended
+    /// straight into RGB565, so no RGBA canvas is allocated. Nothing shows
+    /// until [`Display::present`].
+    ///
+    /// # Errors
+    /// Fails if the rect leaves the screen or the font fails to load.
+    pub fn draw_text(
+        &mut self,
+        rect: Rect,
+        bg: (u8, u8, u8),
+        fg: (u8, u8, u8),
+        text: &str,
+        font_size: f32,
+        font: &str,
+    ) -> Result<()> {
+        self.settle()?;
+        let (_, back) = self.frames();
+        fill_rect(back, SCREEN, rect, rgb565(bg.0, bg.1, bg.2)).context("display: text box")?;
+        let stride = usize::from(SCREEN.w);
+        let (x0, y0) = (usize::from(rect.x), usize::from(rect.y));
+        render_text_coverage(
+            u32::from(rect.w),
+            u32::from(rect.h),
+            text,
+            font_size,
+            font,
+            |x, y, alpha| {
+                // `render_text_coverage` only plots inside the rect, which
+                // lies on the screen (checked by `fill_rect`).
+                if let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y)) {
+                    if let Some(px) = back.get_mut((y0 + y) * stride + x0 + x) {
+                        *px = blend565(*px, fg, alpha);
+                    }
+                }
+            },
+        )
+        .context("display: text")?;
         self.staged.push(rect);
         Ok(())
     }
