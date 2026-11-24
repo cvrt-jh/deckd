@@ -27,7 +27,7 @@ use deckd_core::schema::{ActionConfig, AppConfig};
 use deckd_panel_logic::banner::{
     reloading_banner, result_banner, BannerSpec, BannerStyle, FetchOutcome, FetchSource,
 };
-use deckd_panel_logic::blink::{any_ringing, key_look, on_phase};
+use deckd_panel_logic::blink::{key_look, BlinkEvent, Blinker};
 use deckd_panel_logic::config::{check_panel_config, referenced_entities};
 use deckd_panel_logic::hw::wrap_text;
 use deckd_panel_logic::input::{Gesture, Idle, PressTracker, TouchOutcome};
@@ -148,9 +148,8 @@ pub struct Ui {
     /// Every key renders into this one pixmap (allocated once: the PSRAM
     /// heap has no room for per-render allocations, see `heapwatch`).
     key_pixmap: Pixmap,
-    /// While a `blink_entity` of the config is on: the blink phase at the
-    /// last loop (`true`: the "on" half); `None` while nothing rings.
-    blink: Option<bool>,
+    /// Ring state across loop iterations (blink phase, backlight wake).
+    blinker: Blinker,
 }
 
 impl Ui {
@@ -194,10 +193,11 @@ impl Ui {
             dirty: true,
             fetched: false,
             boot,
-            blink: None,
+            blinker: Blinker::default(),
         };
         ui.load_cached();
-        ui.sync_keys();
+        let now = ui.now_ms();
+        ui.sync_keys(now);
         Ok(ui)
     }
 
@@ -234,7 +234,9 @@ impl Ui {
             self.update_backlight(now);
             self.expire_banner();
             if self.dirty {
-                self.sync_keys();
+                // The same `now` as `update_blink`: keys are drawn in the
+                // phase the blinker recorded, so no half-cycle is skipped.
+                self.sync_keys(now);
             }
             FreeRtos::delay_ms(LOOP_MS);
         }
@@ -375,33 +377,33 @@ impl Ui {
         self.show_banner(&reloading_banner());
         self.refresh(FetchSource::LongPress);
         // The page redraw belongs to the reload too (the loop would do it
-        // on its next turn).
-        self.sync_keys();
+        // on its next turn). The fetch took time: take the blink state at
+        // the same clock reading the keys are drawn with.
+        let now = self.now_ms();
+        self.update_blink(now);
+        self.sync_keys(now);
         window.finish("reload");
     }
 
-    /// While a `blink_entity` is on: keep the backlight full (someone is at
-    /// the door) and redraw on every phase change; `sync_keys` then redraws
-    /// only the keys whose look flipped. The end of a ring needs nothing
-    /// here: the entity's push already marked the keys dirty.
+    /// Ring state (`Blinker`: only while HA is connected; it keeps the
+    /// backlight full while ringing). A start, flip or end marks the keys
+    /// dirty; `sync_keys` then redraws only the keys whose look changed.
     fn update_blink(&mut self, now: u64) {
-        let ringing = self
-            .config
-            .as_ref()
-            .is_some_and(|config| any_ringing(config, self.states.states()));
-        let blink = ringing.then(|| on_phase(now));
-        match (self.blink, blink) {
-            (None, Some(_)) => log::info!("ui: door ringing, backlight full, keys blink"),
-            (Some(_), None) => log::info!("ui: ringing ended"),
-            _ => {}
-        }
-        if let Some(phase) = blink {
-            self.idle.keep_awake(now);
-            if self.blink != Some(phase) {
+        let event = self
+            .blinker
+            .update(self.config.as_ref(), &self.states, &mut self.idle, now);
+        match event {
+            BlinkEvent::Started => {
+                log::info!("ui: door ringing, backlight full, keys blink");
                 self.dirty = true;
             }
+            BlinkEvent::Ended => {
+                log::info!("ui: ringing ended");
+                self.dirty = true;
+            }
+            BlinkEvent::Flipped => self.dirty = true,
+            BlinkEvent::Quiet | BlinkEvent::Steady => {}
         }
-        self.blink = blink;
     }
 
     fn update_backlight(&mut self, now: u64) {
@@ -569,11 +571,10 @@ impl Ui {
     }
 
     /// Redraw every key whose view changed, off-screen, then show them all
-    /// in one frame; keys under the banner wait.
-    fn sync_keys(&mut self) {
+    /// in one frame; keys under the banner wait. `now` is the caller's
+    /// clock reading (one per pass, so all blinking keys share a phase).
+    fn sync_keys(&mut self, now: u64) {
         self.dirty = false;
-        // One clock reading per pass, so all blinking keys share a phase.
-        let now = self.now_ms();
         let start = Instant::now();
         let mut drawn = 0usize;
         for key in 0..LAYOUT.key_count() {
@@ -624,9 +625,7 @@ impl Ui {
         let inputs = button
             .map(|button| key_inputs(button, self.states.states()))
             .unwrap_or_default();
-        let look = button.map_or(Look::State, |button| {
-            key_look(button, self.states.states(), now)
-        });
+        let look = button.map_or(Look::State, |button| key_look(button, &self.states, now));
         KeyView {
             generation: self.generation,
             page: self.pages.current().to_string(),
