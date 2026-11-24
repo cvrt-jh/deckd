@@ -47,8 +47,11 @@ embuild = "0.33"
 # The WebSocket client is a managed component in ESP-IDF 5; esp-idf-svc
 # compiles `ws::client` only when it is enabled. The component manager pins
 # the resolved version in `components_esp32s3.lock`.
+# Pinned to 1.8.*: the redirect analysis in src/ha_ws.rs (one client per
+# session, a second BEFORE_CONNECT = an upgrade redirect, ConnectGuard) was
+# made against 1.8.0's esp_websocket_client.c. Re-check it before moving on.
 [[package.metadata.esp-idf-sys.extra_components]]
-remote_component = { name = "espressif/esp_websocket_client", version = "1.*" }
+remote_component = { name = "espressif/esp_websocket_client", version = "1.8.*" }
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
