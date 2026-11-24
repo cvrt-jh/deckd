@@ -33,8 +33,24 @@ for candidate in "${boots[@]}"; do
 	[[ $candidate -nt $boot ]] && boot=$candidate
 done
 
+# espflash always writes the app to ota_0; erasing otadata makes the
+# bootloader boot it even after an OTA update switched to ota_1. espflash
+# takes --erase-parts once, so a caller's list (e.g. nvs) gets otadata added.
+args=()
+erase=otadata
+while (($# > 0)); do
+	if [[ $1 == --erase-parts ]] && (($# > 1)); then
+		erase="$2,otadata"
+		shift 2
+	else
+		args+=("$1")
+		shift
+	fi
+done
+
 exec espflash flash --monitor --chip esp32s3 \
 	--bootloader "$boot" \
 	--partition-table "$here/partitions.csv" \
 	--flash-size 16mb \
-	"$@" "$elf"
+	--erase-parts "$erase" \
+	${args[@]+"${args[@]}"} "$elf"

@@ -30,3 +30,11 @@ CONFIG_FREERTOS_HZ=1000
 # headers (Authorization: Bearer <token>) at DEBUG and VERBOSE.
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 CONFIG_LOG_MAXIMUM_LEVEL_INFO=y
+
+# OTA (src/ota.rs, threat model A4): an image booted after an update stays
+# pending until the firmware marks it valid; a reset before that returns to
+# the previous slot. Needs the bootloader built from these defaults
+# (tools/flash.sh flashes it).
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+# Request headers incl. the 128-hex X-Deckpanel-Signature (default 512).
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024

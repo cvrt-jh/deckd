@@ -1,7 +1,8 @@
 //! deckd panel firmware for the Waveshare ESP32-S3-Touch-LCD-4.
 //!
 //! Boot order: settings from NVS -> display -> cached config from flash
-//! (rendered at once) -> Wi-Fi supervisor, HA WebSocket thread, action
+//! (rendered at once) -> Wi-Fi supervisor -> OTA listener ([`ota`], marks
+//! the image valid once Wi-Fi is connected) -> HA WebSocket thread, action
 //! worker -> UI loop. After the first Wi-Fi connect the UI fetches the config
 //! from HA and `check_panel_config`s it: on success it is cached and
 //! rendered, on failure the cached one stays and a red banner
@@ -23,6 +24,7 @@ mod config_store;
 mod display;
 mod fetch;
 mod ha_ws;
+mod ota;
 mod settings;
 mod stack;
 mod touch;
@@ -50,9 +52,14 @@ use crate::ui::Ui;
 /// overflow and the session restart: memory stays bounded.
 const UI_QUEUE: usize = 32;
 
+// The app descriptor carries CARGO_PKG_VERSION; OTA compares it with the
+// candidate image's (threat model A9).
+sys::esp_app_desc!();
+
 fn main() {
     sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
+    ota::log_boot();
 
     if let Err(err) = run() {
         log::error!("fatal: {err:#}");
@@ -128,6 +135,14 @@ fn run() -> Result<()> {
     match settings {
         Err(msg) => ui.show_permanent_banner(&msg),
         Ok(settings) => {
+            if cfg!(feature = "rollback-test") {
+                // Test image: never reaches Wi-Fi, so it is never marked
+                // valid and the bootloader rolls it back on the next reset.
+                log::warn!("ota: rollback-test: parked before Wi-Fi");
+                loop {
+                    FreeRtos::delay_ms(1000);
+                }
+            }
             let wifi_up = Arc::new(AtomicBool::new(false));
             if let Err(err) = wifi::start(
                 peripherals.modem,
@@ -139,6 +154,11 @@ fn run() -> Result<()> {
             ) {
                 log::error!("wifi: {err:#}");
                 ui.show_banner(&format!("wifi: {err:#}"));
+            }
+            // After the display and the Wi-Fi driver: binds the listener,
+            // marks the image valid once Wi-Fi is connected.
+            if let Err(err) = ota::start(wifi_up.clone()) {
+                log::error!("ota: {err:#}");
             }
             let ha = match ha_ws::start(settings.clone(), ui.referenced(), wifi_up, ui_tx) {
                 Ok(ha) => Some(ha),

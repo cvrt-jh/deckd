@@ -1,6 +1,6 @@
 [package]
 name = "deckd-panel"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 resolver = "2"
 rust-version = "1.82"
@@ -22,6 +22,15 @@ opt-level = "s"
 [profile.dev]
 debug = true # symbols do not increase the flashed size
 opt-level = "z"
+
+[features]
+# OTA device tests only (threat model A4, A3); never in a release image.
+# Parks before Wi-Fi, so the image is never marked valid and the bootloader
+# rolls it back on the next reset.
+rollback-test = []
+# Keeps the image pending verification for 30 s after Wi-Fi is up (uploads
+# get 503 meanwhile).
+pending-hold-test = []
 
 [dependencies]
 anyhow = "1"
