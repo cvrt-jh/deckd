@@ -21,6 +21,7 @@
 //! before sending, never logged, and zeroized afterwards.
 
 use std::collections::BTreeSet;
+use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::sync::Arc;
@@ -42,6 +43,7 @@ use esp_idf_svc::ws::client::{
 use zeroize::Zeroizing;
 
 use crate::settings::Settings;
+use crate::stack::StackWatch;
 use crate::ui::UiEvent;
 
 /// Stack of the HA thread; `serde_json` recurses up to 128 levels.
@@ -49,6 +51,8 @@ const STACK: usize = 32 * 1024;
 /// Stack of ESP-IDF's WebSocket task, which only runs
 /// [`EventSink::on_event`].
 const WS_TASK_STACK: usize = 8 * 1024;
+/// Name of ESP-IDF's WebSocket task (the client's default `task_name`).
+const WS_TASK_NAME: &CStr = c"websocket_task";
 /// Messages waiting between the WebSocket task and the HA thread.
 const QUEUE: usize = 8;
 /// Timeout of one send on the WebSocket.
@@ -104,6 +108,8 @@ pub fn start(
         commands: command_rx,
         ui,
         next_id: 1,
+        stack: StackWatch::new("ha"),
+        ws_stack: StackWatch::new("websocket_task"),
     };
     thread::Builder::new()
         .name("ha".into())
@@ -121,6 +127,9 @@ struct Ha {
     ui: SyncSender<UiEvent>,
     /// Next command id; ids are never reused on a connection.
     next_id: u32,
+    /// Stack marks of this thread and of ESP-IDF's WebSocket task.
+    stack: StackWatch,
+    ws_stack: StackWatch,
 }
 
 /// Per-connection state.
@@ -148,6 +157,7 @@ impl Ha {
             // next session subscribes to.
             while !wifi_up.load(Ordering::Acquire) {
                 self.take_commands();
+                self.stack.tick();
                 thread::sleep(POLL);
             }
             let ended = self.session();
@@ -160,6 +170,7 @@ impl Ha {
             let until = Instant::now() + delay;
             while Instant::now() < until {
                 self.take_commands();
+                self.stack.tick();
                 thread::sleep(POLL);
             }
         }
@@ -206,6 +217,9 @@ impl Ha {
         };
         let start = Instant::now();
         loop {
+            self.stack.tick();
+            // `client` is alive here, and with it its task.
+            self.ws_stack.tick_task(WS_TASK_NAME);
             if lossy.load(Ordering::Acquire) {
                 log::warn!("ha: event queue overflowed, reconnecting for a fresh state");
                 break;

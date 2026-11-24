@@ -24,6 +24,7 @@ mod display;
 mod fetch;
 mod ha_ws;
 mod settings;
+mod stack;
 mod touch;
 mod ui;
 mod wifi;

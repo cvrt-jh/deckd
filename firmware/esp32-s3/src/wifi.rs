@@ -22,6 +22,7 @@ use esp_idf_svc::sys;
 use esp_idf_svc::wifi::{AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi};
 
 use crate::settings::{Credentials, Settings};
+use crate::stack::StackWatch;
 use crate::ui::UiEvent;
 
 /// How often the supervisor checks the link while it is up.
@@ -90,7 +91,9 @@ fn supervise(
 ) {
     let mut backoff = Backoff::new();
     let mut failed = false;
+    let mut stack = StackWatch::new("wifi");
     loop {
+        stack.tick();
         if matches!(wifi.is_connected(), Ok(true)) && up.load(Ordering::Acquire) {
             thread::sleep(CHECK_INTERVAL);
             continue;
