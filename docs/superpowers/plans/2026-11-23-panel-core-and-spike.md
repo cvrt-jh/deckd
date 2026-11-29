@@ -17,7 +17,7 @@
 - deckd-core: no tokio, no `notify`, no filesystem, no network, no `std::env`.
 - No `#[allow(...)]` / `#![allow(...)]` in new code (global rule). Float-to-int via `num_traits::ToPrimitive` (`to_u32()` etc.) or `try_from`, never `as` that clippy flags.
 - `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` clean for the workspace.
-- Cargo target dirs on `/Volumes/SANDISK-4TB/cargo-target/<project>` (`deckd`, `deckd-esp`) - hook 20.
+- Cargo target dirs on `/Volumes/SAMSUNG-4TB/cargo-target/<project>` (`deckd`, `deckd-esp`) - hook 20.
 - Secrets (Wi-Fi PSK) only from `~/Git/.env` via `with-env`, never printed, never committed, never in the TOML.
 - No `Co-Authored-By` lines in commits. Only hyphen-minus dashes.
 - Board: `/dev/cu.usbmodem103401`, native USB serial/JTAG `303a:1001`, powered by USB-C.
@@ -135,7 +135,7 @@ Proves the hardware stack. Minimal tests (spike), but it lives in the repo as th
 - `wifi::connect(nvs) -> anyhow::Result<EspWifi>` reading NVS namespace `deckpanel` keys `wifi_ssid`, `wifi_psk`.
 - Pin map and ST7701S init sequence: from the Waveshare wiki/demo for ESP32-S3-Touch-LCD-4 (RGB panel, GT911 on I2C, IO expander drives LCD reset/CS and backlight), recorded as named constants in `display.rs`/`touch.rs` with a source link comment.
 
-- [ ] **Step 1:** Build: `. ~/export-esp.sh && CARGO_TARGET_DIR=/Volumes/SANDISK-4TB/cargo-target/deckd-esp cargo build --release` in `firmware/esp32-s3` (this also proves deckd-core compiles for `xtensa-esp32s3-espidf`).
+- [ ] **Step 1:** Build: `. ~/export-esp.sh && CARGO_TARGET_DIR=/Volumes/SAMSUNG-4TB/cargo-target/deckd-esp cargo build --release` in `firmware/esp32-s3` (this also proves deckd-core compiles for `xtensa-esp32s3-espidf`).
 - [ ] **Step 2: Screen.** `main` renders a key with `deckd_core::render::render_button` (label `"deckd\npanel"`, bg `#FFC107`, text `#000000`, `jb-bold`, 22) at 120 px into every `layout.key_rect(i)` of `Grid4x4`, label = index. Flash `espflash flash --monitor --port /dev/cu.usbmodem103401`. Expected: Jay sees 16 amber keys numbered 0-15, row-major from top-left.
 - [ ] **Step 3: Touch.** Log `key_at` for each touch. Jay taps the four corner keys; expected log `key 0`, `key 3`, `key 12`, `key 15`; a tap on a gap logs `no key`. If axes are swapped/mirrored, fix in `touch.rs`, re-run.
 - [ ] **Step 4: Wi-Fi, error path.** Flash with empty NVS. Expected: log `wifi: no credentials in NVS (deckpanel/wifi_ssid)`, screen stays up, no reboot loop.

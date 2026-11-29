@@ -23,7 +23,7 @@
 - No flash encryption, no secure boot (Jay). OTA images must carry an ed25519 signature (this plan, threat model A3).
 - No `#[allow]`, no swallowed errors, no `unwrap`/`expect`/panic in firmware non-test code; numeric conversions via `ToPrimitive`/`try_from`.
 - Secrets never printed: no `Debug`/`Display` on secret-holding types; scripts load via `with-env`.
-- Target dirs: `/Volumes/SANDISK-4TB/cargo-target/deckd` (host), `.../deckd-esp` (firmware). Firmware toolchain `esp-1.93` (`~/export-esp-1.93.sh`).
+- Target dirs: `/Volumes/SAMSUNG-4TB/cargo-target/deckd` (host; the SanDisk until 2026-11-29), `.../deckd-esp` (firmware). Firmware toolchain `esp-1.93` (`~/export-esp-1.93.sh`).
 - Only hyphen-minus dashes. No `Co-Authored-By`. Scoped tests per task; one `full-suite` at the merge point.
 - Board on `/dev/cu.usbmodem103401`, IP 10.0.9.13, HA at `http://10.0.9.11:8123`, HA files via `ssh homelab-ha` (`/config/www/`).
 
